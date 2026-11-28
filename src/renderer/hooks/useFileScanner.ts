@@ -22,10 +22,11 @@ export function useFileScanner() {
     await window.electronAPI.cancelScan();
     dispatch({ type: 'SCAN_START', scanId, sourcePath: target });
     try {
-      await window.electronAPI.scanFiles(target, pattern, scanId);
+      const result = await window.electronAPI.scanFiles(target, pattern, scanId);
+      if (result?.ok === false) dispatch({ type: 'SCAN_ERROR', scanId, message: result.message });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Scan failed';
-      dispatch({ type: 'SCAN_ERROR', message });
+      dispatch({ type: 'SCAN_ERROR', scanId, message });
     }
   }, [selectedSource, folderPreset, customPattern, dispatch]);
 

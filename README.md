@@ -53,13 +53,15 @@
 
 ## FTP source
 
-For cameras and NAS devices that expose an FTP server (Canon EOS / Nikon WT / Sony FTP push, or your own server), switch the source panel to **FTP** and enter:
+To pull media from an FTP server on a NAS or compatible camera, switch the source panel to **FTP** and enter:
 
-- Host and port (FTP default 21, FTPS-explicit common on 990)
-- User, password
+- Host and port (usually 21 for FTP and explicit FTPS; check the server setup)
+- User and password
 - Remote path (commonly `/DCIM`)
 
-**Test** checks the connection and counts media files. **Mirror & Scan** downloads everything under the remote path to a staging directory inside the app's user data folder. The scan handles EXIF, duplicates, picks and imports the same way it does for a local card. Subsequent mirrors skip files already present at the same size.
+**Check source** verifies the listing and counts supported media. **Mirror and scan** stages new or changed files and checks transferred sizes before showing them in review. You can cancel without starting a scan. Removed remote files stay out of the current review, and existing staged copies are not automatically deleted. A cached file is reused only when the server supplies a matching modification time and the local copy still matches the last completed mirror. After the 1.5.20 update, the first mirror downloads into a new cache; it does not delete previous imports.
+
+If your camera sends images instead of hosting a server, set up a receiver for camera push and point Keptra at the receiver's completed-file folder, or mirror the receiver's FTP server. Entering the camera IP in **FTP Source** does not receive pushes.
 
 ## Protected / locked files first
 

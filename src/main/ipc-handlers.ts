@@ -17,7 +17,7 @@ import { ImportLedgerWriter, readLatestImportLedger as readLatestImportLedgerFil
 import { isDuplicate } from './services/duplicate-detector';
 import { generatePreview, generatePreviewPayload, getThumbnailPayload, peekPreviewFile, getPreviewCacheDirectory, getRawPreviewQualitySetting, isSharpAvailable } from './services/exif-parser';
 import { checkForUpdate, fetchUpdateHistory, readLastKnownGoodUpdateMetadata } from './services/update-checker';
-import { probeFtp, mirrorFtp } from './services/ftp-source';
+import { probeFtp, mirrorFtp, readFtpMirrorSelection } from './services/ftp-source';
 import { activateLicenseInput, checkHostedLicenseStatus, validateLicenseKey } from './services/license';
 import { analyzeFaces, cancelActiveFacePreprocessing, disposeFaceEngine, faceModelsAvailable, serializeEmbedding, isGpuAvailable, getActualExecutionProvider, getFaceFeatureOptions, getFaceProviderDiagnostics, getProductionFastDetectorRuntimeStatus, configureGpuAcceleration, configureGpuDevice, configureCpuOptimization, configureFaceFeatureOptions, configureFaceThroughput, clearImageDecodeCache, diagnoseFaceEngine, runFaceGpuStressTest, isNanoDetSportsFallbackActive } from './services/face-engine';
 import type { ExifOrientation, FaceAnalysisProfile } from './services/face-engine';
@@ -1932,6 +1932,8 @@ async function runAutomatedFtpSync(trigger: 'manual' | 'launch' | 'interval'): P
 
     const scanned: MediaFile[] = [];
     const pattern = settings.folderPreset === 'custom' ? settings.customPattern : undefined;
+    const mirroredFiles = await readFtpMirrorSelection(stagingDir);
+    if (!mirroredFiles) throw new Error('The FTP mirror did not supply a completed file listing.');
     await scanFiles(
       stagingDir,
       (batch) => {
@@ -1939,8 +1941,11 @@ async function runAutomatedFtpSync(trigger: 'manual' | 'launch' | 'interval'): P
       },
       () => undefined,
       pattern,
-      { generateThumbnails: false },
+      { generateThumbnails: false, mirroredFiles },
     );
+    if (ftpSyncAbort.signal.aborted || scanned.length !== mirroredFiles.size) {
+      throw new Error('FTP sync was interrupted before the mirrored files could be indexed.');
+    }
 
     const importConfig: ImportConfig = {
       sourcePath: stagingDir,
@@ -2697,6 +2702,8 @@ export function registerIpcHandlers(): void {
       protectedFiles: 0,
     };
     try {
+      const mirroredFiles = await readFtpMirrorSelection(sourcePath);
+      if (scanGeneration !== scanEventGeneration) return;
       const total = await measurePerformance('scan.total', () => scanFiles(
         sourcePath,
         (batch) => {
@@ -2719,6 +2726,7 @@ export function registerIpcHandlers(): void {
         },
         folderPattern,
         {
+          mirroredFiles,
           onDiagnostics: (diagnostics) => {
             fileDiagnostics = diagnostics;
           },
@@ -2760,7 +2768,7 @@ export function registerIpcHandlers(): void {
         staleEventsIgnored: 0,
       };
       sendToRenderer(IPC.SCAN_DIAGNOSTICS, scanId, diagnostics);
-      sendToRenderer(IPC.SCAN_COMPLETE, scanId, 0);
+      return ipcError('SCAN_FAILED', err instanceof Error ? err.message : 'Scan failed.');
     } finally {
       flushThumbnailBuffer();
     }
@@ -3260,7 +3268,7 @@ export function registerIpcHandlers(): void {
     }
   }, ([config]) => isImportConfig(config) ? null : ipcError('VALIDATION_ERROR', 'Invalid import config payload.'));
 
-  handleIpc(IPC.IMPORT_RETRY_FAILED, async (_event, config: ImportConfig) => {
+  handleIpc(IPC.IMPORT_RETRY_FAILED, async (_event, config: ImportConfig, expectedLedgerId?: string) => {
     const licenseStatus = await getLicenseStatus();
     if (!licenseStatus.valid) {
       return {
@@ -3283,9 +3291,26 @@ export function registerIpcHandlers(): void {
         durationMs: 0,
       } satisfies ImportResult;
     }
-    const retryPaths = latest.items
+    const retryPaths = [...new Set(latest.items
       .filter((item) => item.status === 'failed' || item.status === 'pending')
-      .map((item) => item.sourcePath);
+      .map((item) => item.sourcePath))];
+    const recoveryBlocked = (message: string): ImportResult => ({
+      imported: 0,
+      skipped: 0,
+      verified: 0,
+      errors: [{ file: 'recovery', error: message }],
+      totalBytes: 0,
+      durationMs: 0,
+      recoveryCount: retryPaths.length,
+    });
+    if (expectedLedgerId && expectedLedgerId !== latest.id) {
+      return recoveryBlocked('Import history changed. Refresh it and confirm the files to retry.');
+    }
+    if (path.resolve(config.sourcePath) !== path.resolve(latest.sourcePath)
+      || path.resolve(config.destRoot) !== path.resolve(latest.destRoot)
+      || config.saveFormat !== latest.saveFormat) {
+      return recoveryBlocked('Restore the previous source, destination and output format before retrying.');
+    }
     if (retryPaths.length === 0) {
       return {
         imported: 0,
@@ -3299,19 +3324,12 @@ export function registerIpcHandlers(): void {
     }
     const retryConfig: ImportConfig = { ...config, selectedPaths: retryPaths };
     const filesToImport = filterFilesForImport(scannedFiles, retryConfig);
-    if (filesToImport.length === 0) {
-      return {
-        imported: 0,
-        skipped: 0,
-        verified: 0,
-        errors: [{
-          file: 'recovery',
-          error: 'Retry needs the previous source to be scanned first so failed and pending files can be matched.',
-        }],
-        totalBytes: 0,
-        durationMs: 0,
-        recoveryCount: retryPaths.length,
-      } satisfies ImportResult;
+    if (filesToImport.length !== retryPaths.length) {
+      // Replacing latest.json with a partial retry would drop the unresolved
+      // items from the next recovery screen. Keep the current ledger intact.
+      return recoveryBlocked(filesToImport.length === 0
+        ? 'Retry needs the previous source to be scanned first so failed and pending files can be matched.'
+        : `Only ${filesToImport.length} of ${retryPaths.length} recovery files are eligible in this scan. Reconnect the source and check your import settings, then retry. Nothing was copied.`);
     }
     const ledgerWriter = new ImportLedgerWriter(getLedgersDir(), retryConfig);
     const result = await importFiles(filesToImport, retryConfig, (progress) => {
@@ -3331,7 +3349,8 @@ export function registerIpcHandlers(): void {
       });
     await recordCatalogImport(retryConfig, result).catch((error) => log.warn('[catalog] retry record failed', error));
     return result;
-  }, ([config]) => isImportConfig(config) ? null : ipcError('VALIDATION_ERROR', 'Invalid import config payload.'));
+  }, ([config, expectedLedgerId]) => isImportConfig(config) && (expectedLedgerId === undefined || isNonEmptyString(expectedLedgerId))
+    ? null : ipcError('VALIDATION_ERROR', 'Invalid import recovery payload.'));
 
   handleIpc(IPC.IMPORT_CANCEL, async () => {
     cancelImport();
@@ -3741,26 +3760,30 @@ export function registerIpcHandlers(): void {
 
   let ftpAbort: AbortController | null = null;
   handleIpc(IPC.FTP_MIRROR_START, async (_event, config: FtpConfig) => {
-    ftpAbort?.abort();
-    ftpAbort = new AbortController();
+    if (ftpAbort) return { ok: false as const, error: 'An FTP mirror is still running.' };
+    const controller = new AbortController();
+    ftpAbort = controller;
     try {
       const stagingDir = await mirrorFtp(
         config,
         (done, total, name) => {
-          sendToRenderer(IPC.FTP_MIRROR_PROGRESS, { done, total, name });
+          if (!controller.signal.aborted) sendToRenderer(IPC.FTP_MIRROR_PROGRESS, { done, total, name });
         },
-        ftpAbort.signal,
+        controller.signal,
       );
+      if (controller.signal.aborted) return { ok: false as const, cancelled: true };
       return { ok: true as const, stagingDir };
     } catch (err) {
+      if (controller.signal.aborted) return { ok: false as const, cancelled: true };
       const message = err instanceof Error ? err.message : 'FTP mirror failed';
       return { ok: false as const, error: message };
+    } finally {
+      ftpAbort = null;
     }
   }, ([config]) => isFtpConfig(config) ? null : ipcError('VALIDATION_ERROR', 'Invalid FTP config payload.'));
 
   handleIpc(IPC.FTP_MIRROR_CANCEL, async () => {
     ftpAbort?.abort();
-    ftpAbort = null;
   });
 
   handleIpc(IPC.FTP_SYNC_RUN, async () => {

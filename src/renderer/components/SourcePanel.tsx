@@ -63,7 +63,7 @@ function SourceCard({
 }
 
 export function SourcePanel() {
-  const { volumes, selectedSource, scanDiagnostics, files, phase, sourceKind, scanPaused, volumeImportQueue, experienceMode, importRunning } = useAppState();
+  const { volumes, selectedSource, scanDiagnostics, files, phase, sourceKind, scanPaused, volumeImportQueue, experienceMode, importRunning, ftpStatus } = useAppState();
   const dispatch = useAppDispatch();
   const { startScan, cancelScan, pauseScan, resumeScan } = useFileScanner();
   const isPro = experienceMode === 'pro';
@@ -75,10 +75,12 @@ export function SourcePanel() {
   const [watchNotice, setWatchNotice] = useState<string | null>(null);
   const [catalogNotice, setCatalogNotice] = useState<string | null>(null);
   const [scanStopping, setScanStopping] = useState(false);
-  const sourceChangeLocked = phase === 'scanning' || importRunning;
+  const ftpBusy = ftpStatus === 'probing' || ftpStatus === 'mirroring';
+  const sourceChangeLocked = phase === 'scanning' || importRunning || ftpBusy;
   const sourceBusyTitle = importRunning
     ? 'Import is running. Wait for it to finish before changing source.'
-    : 'Scan is running. Stop it before changing source.';
+    : ftpBusy ? 'Wait for the FTP check or mirror to finish before changing source.'
+      : 'Scan is running. Stop it before changing source.';
 
   useEffect(() => {
     if (!isPro && sourceKind === 'ftp') {

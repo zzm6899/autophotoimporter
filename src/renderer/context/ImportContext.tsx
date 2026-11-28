@@ -174,7 +174,7 @@ export type Action =
   | { type: 'SCAN_BATCH'; files: MediaFile[]; scanId?: string }
   | { type: 'SCAN_COMPLETE'; scanId?: string }
   | { type: 'SCAN_DIAGNOSTICS'; scanId?: string; diagnostics: ScanDiagnostics }
-  | { type: 'SCAN_ERROR'; message: string }
+  | { type: 'SCAN_ERROR'; scanId?: string; message: string }
   | { type: 'SCAN_PAUSE' }
   | { type: 'SCAN_RESUME' }
   | { type: 'SET_DESTINATION'; path: string }
@@ -889,6 +889,7 @@ export function reducer(state: State, action: Action): State {
         },
       };
     case 'SCAN_ERROR':
+      if (action.scanId && action.scanId !== state.activeScanId) return withStaleScanEventIgnored(state);
       return { ...state, activeScanId: null, scanDiagnostics: null, phase: 'idle', scanError: action.message, scanPaused: false };
     case 'SCAN_PAUSE':
       return { ...state, scanPaused: true };

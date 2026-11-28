@@ -7,6 +7,7 @@ import type { PoseKeypoints } from '../shared/types';
 
 export interface FtpProbeResult {
   ok: boolean;
+  message?: string;
   error?: string;
   fileCount?: number;
   totalBytes?: number;
@@ -14,6 +15,8 @@ export interface FtpProbeResult {
 
 export interface FtpMirrorResult {
   ok: boolean;
+  cancelled?: boolean;
+  message?: string;
   stagingDir?: string;
   error?: string;
 }
@@ -106,7 +109,7 @@ const api = {
   },
 
   // Scanning
-  scanFiles: (sourcePath: string, folderPattern?: string, scanId?: string): Promise<void> =>
+  scanFiles: (sourcePath: string, folderPattern?: string, scanId?: string): Promise<void | { ok: false; message: string }> =>
     ipcRenderer.invoke(IPC.SCAN_START, sourcePath, folderPattern, scanId),
   onScanBatch: (cb: (scanId: string, files: MediaFile[]) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, scanId: string, files: MediaFile[]) => cb(scanId, files);
@@ -151,8 +154,8 @@ const api = {
     ipcRenderer.invoke(IPC.IMPORT_PREFLIGHT, config),
   runImportBenchmark: (query: ImportBenchmarkQuery): Promise<ImportBenchmarkResult> =>
     ipcRenderer.invoke(IPC.IMPORT_BENCHMARK, query),
-  retryFailedImport: (config: ImportConfig): Promise<ImportResult> =>
-    ipcRenderer.invoke(IPC.IMPORT_RETRY_FAILED, config),
+  retryFailedImport: (config: ImportConfig, expectedLedgerId?: string): Promise<ImportResult> =>
+    ipcRenderer.invoke(IPC.IMPORT_RETRY_FAILED, config, expectedLedgerId),
   getLatestImportLedger: (): Promise<ImportLedger | null> =>
     ipcRenderer.invoke(IPC.IMPORT_LEDGER_LATEST),
   getImportHealthSummary: (): Promise<ImportHealthSummary> =>

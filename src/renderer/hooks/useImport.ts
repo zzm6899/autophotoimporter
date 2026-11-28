@@ -10,6 +10,7 @@ type NormalizedJobState = 'queued' | 'running' | 'paused' | 'cancelled' | 'compl
 type QueuedImportJob = {
   config: ImportConfig;
   retryFailed: boolean;
+  expectedRecoveryLedgerId?: string;
   destination: string;
   playSoundOnComplete: boolean;
   completeSoundPath: string;
@@ -21,6 +22,7 @@ let importRunnerActive = false;
 
 type StartImportOptions = {
   retryFailed?: boolean;
+  expectedRecoveryLedgerId?: string;
   dryRun?: boolean;
   selectedPathsOverride?: string[];
   includeRejected?: boolean;
@@ -94,7 +96,7 @@ export function useImport() {
 
     try {
       const result = job.retryFailed
-        ? await window.electronAPI.retryFailedImport(job.config)
+        ? await window.electronAPI.retryFailedImport(job.config, job.expectedRecoveryLedgerId)
         : await window.electronAPI.startImport(job.config);
       if (runId !== latestImportRunId) return;
       importStateRef.current = result.errors.length > 0 ? 'failed' : 'completed';
@@ -292,6 +294,7 @@ export function useImport() {
     const job: QueuedImportJob = {
       config,
       retryFailed: !!options?.retryFailed,
+      expectedRecoveryLedgerId: options?.expectedRecoveryLedgerId,
       destination,
       playSoundOnComplete,
       completeSoundPath,
