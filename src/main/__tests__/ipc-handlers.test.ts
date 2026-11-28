@@ -110,6 +110,7 @@ vi.mock('../services/cache-lifecycle', () => ({
 vi.mock('../services/ftp-source', () => ({
   probeFtp: vi.fn(),
   mirrorFtp: vi.fn(),
+  readFtpMirrorSelection: vi.fn(),
 }));
 
 vi.mock('../services/update-checker', () => ({
@@ -157,6 +158,7 @@ import {
 } from '../ipc-handlers';
 import { importFiles } from '../services/import-engine';
 import { scanFiles } from '../services/file-scanner';
+import { mirrorFtp, readFtpMirrorSelection } from '../services/ftp-source';
 import { isDuplicate } from '../services/duplicate-detector';
 import { generatePreview, generatePreviewPayload, setRawPreviewCache, setRawPreviewQuality } from '../services/exif-parser';
 import { checkForUpdate, fetchUpdateHistory, readLastKnownGoodUpdateMetadata } from '../services/update-checker';
@@ -556,19 +558,75 @@ describe('IPC Handlers', () => {
         expect.any(Function),
         expect.any(Function),
       );
+
+      const config = { sourcePath: '/src', destRoot: '/dest', skipDuplicates: true, saveFormat: 'original', jpegQuality: 90 };
+      mockImportFiles.mockClear();
+      const ledgerWriteCount = () => mockWriteFile.mock.calls.filter(([target]) => String(target).includes('import-ledgers')).length;
+      const priorLedgerWrites = ledgerWriteCount();
+      await expect(getHandler('import:retry-failed')({}, config, 'no-longer-latest')).resolves.toMatchObject({
+        errors: [{ file: 'recovery', error: expect.stringContaining('Import history changed') }],
+      });
+      await expect(getHandler('import:retry-failed')({}, { ...config, saveFormat: 'jpeg' }, 'ledger-1')).resolves.toMatchObject({
+        errors: [{ file: 'recovery', error: expect.stringContaining('output format') }],
+      });
+      mockScanFiles.mockImplementation(async (_path, onBatch) => {
+        onBatch([files[0]]);
+        return 1;
+      });
+      await getHandler('scan:start')({}, '/src');
+      await expect(getHandler('import:retry-failed')({}, config, 'ledger-1')).resolves.toMatchObject({
+        recoveryCount: 2,
+        errors: [{ file: 'recovery', error: expect.stringContaining('Only 1 of 2 recovery files') }],
+      });
+      expect(mockImportFiles).not.toHaveBeenCalled();
+      expect(ledgerWriteCount()).toBe(priorLedgerWrites);
+    });
+  });
+
+  describe('FTP mirror', () => {
+    it('returns cancellation without exposing a staging source, even if the mirror resolves', async () => {
+      const mockWin = { webContents: { send: vi.fn() } };
+      mockGetAllWindows.mockReturnValue([mockWin] as any);
+      let finish!: () => void;
+      vi.mocked(mirrorFtp).mockImplementationOnce(async (_config, progress, signal) => {
+        await new Promise<void>((resolve) => { finish = resolve; });
+        expect(signal?.aborted).toBe(true);
+        progress(1, 1, 'IMG_0001.JPG');
+        return '/staging';
+      });
+      const start = getHandler('ftp:mirror-start');
+      // Registering test handlers repeats registration. Retrieve the paired
+      // cancel callback from the same registration as the start callback.
+      const cancel = mockHandle.mock.calls.find(([channel]) => channel === 'ftp:mirror-cancel')?.[1];
+      const result = start({}, { host: 'camera.local', port: 21, user: 'user', password: '', remotePath: '/DCIM', secure: false });
+      await cancel?.({});
+      finish();
+      await expect(result).resolves.toEqual({ ok: false, cancelled: true });
+      expect(mockWin.webContents.send).not.toHaveBeenCalledWith('ftp:mirror-progress', expect.anything());
     });
   });
 
   describe('SCAN_START', () => {
-    it('catches errors and sends SCAN_COMPLETE(0)', async () => {
+    it('passes the committed FTP snapshot into a normal scan start', async () => {
+      const selection = new Map([['/staging/IMG_0001.JPG', { size: 77, modifiedAtMs: 42 }]]);
+      vi.mocked(readFtpMirrorSelection).mockResolvedValueOnce(selection);
+      mockScanFiles.mockResolvedValue(1);
+      await getHandler('scan:start')({}, '/staging', undefined, 'ftp-scan');
+      expect(mockScanFiles).toHaveBeenCalledWith('/staging', expect.any(Function), expect.any(Function), undefined,
+        expect.objectContaining({ mirroredFiles: selection }));
+    });
+
+    it('reports a scan failure rather than completing as an empty scan', async () => {
       const mockWin = { webContents: { send: vi.fn() } };
       mockGetAllWindows.mockReturnValue([mockWin] as any);
       mockScanFiles.mockRejectedValue(new Error('scan failed'));
 
       const handler = getHandler('scan:start');
-      await handler({}, '/some/path', undefined, 'scan-test');
+      await expect(handler({}, '/some/path', undefined, 'scan-test')).resolves.toMatchObject({
+        ok: false, code: 'SCAN_FAILED', message: 'scan failed',
+      });
 
-      expect(mockWin.webContents.send).toHaveBeenCalledWith('scan:complete', 'scan-test', 0);
+      expect(mockWin.webContents.send).not.toHaveBeenCalledWith('scan:complete', 'scan-test', 0);
     });
 
     it('accumulates batches and sends SCAN_COMPLETE with total', async () => {

@@ -56,7 +56,7 @@ vi.mock('../services/import-engine', () => ({
 }));
 
 vi.mock('../services/duplicate-detector', () => ({ isDuplicate: vi.fn() }));
-vi.mock('../services/ftp-source', () => ({ probeFtp: vi.fn(), mirrorFtp: vi.fn() }));
+vi.mock('../services/ftp-source', () => ({ probeFtp: vi.fn(), mirrorFtp: vi.fn(), readFtpMirrorSelection: vi.fn() }));
 vi.mock('../services/update-checker', () => ({
   checkForUpdate: vi.fn().mockResolvedValue({ status: 'up-to-date' }),
   fetchUpdateHistory: vi.fn().mockResolvedValue([]),

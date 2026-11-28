@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 1.5.20
+
+### Fixed
+- FTP listing errors now identify the failed folder instead of reporting a successful empty mirror. Transfers are staged and size-checked before review, and cancelling closes the connection without starting a scan.
+- FTP review and automated sync use the latest completed mirror listing, excluding stale cache files without deleting them. Same-size files are refreshed unless the server timestamp and prior local snapshot still match.
+- Import recovery refuses stale or mismatched sessions and partial retries instead of dropping files from the recovery ledger. Restore Session also restores the original output format.
+
+### Improved
+- The FTP Source panel gives clearer connection checks, progress and cancellation states, locks settings during an operation and distinguishes pulling from an FTP server from receiving camera pushes.
+
 ## 1.5.14 - 2026-08-13
 
 ### Fixed

@@ -140,7 +140,7 @@ function formatRecoveryBytes(bytes: number): string {
 
 export function ImportResumeView({ tone = 'panel' }: ImportResumeViewProps) {
   const dispatch = useAppDispatch();
-  const { selectedSource, destination, phase, importRunning } = useAppState();
+  const { selectedSource, destination, saveFormat, phase, importRunning } = useAppState();
   const { startScan } = useFileScanner();
   const { startImport } = useImport();
   const [ledger, setLedger] = useState<ImportLedger | null>(null);
@@ -151,7 +151,7 @@ export function ImportResumeView({ tone = 'panel' }: ImportResumeViewProps) {
   const activeRestoreRef = useRef<SessionRestoreAbortRequest | null>(null);
 
   const summary = useMemo(() => summarizeImportLedger(ledger), [ledger]);
-  const currentSessionMatches = !!ledger && selectedSource === ledger.sourcePath && destination === ledger.destRoot;
+  const currentSessionMatches = !!ledger && selectedSource === ledger.sourcePath && destination === ledger.destRoot && saveFormat === ledger.saveFormat;
   const retryDisabled = !currentSessionMatches || summary.actionableCount === 0 || importRunning || phase === 'importing' || phase === 'scanning';
   const compact = tone === 'panel';
 
@@ -186,6 +186,7 @@ export function ImportResumeView({ tone = 'panel' }: ImportResumeViewProps) {
     if (!ledger) return;
     dispatch({ type: 'SELECT_SOURCE', path: ledger.sourcePath });
     dispatch({ type: 'SET_DESTINATION', path: ledger.destRoot });
+    dispatch({ type: 'SET_SAVE_FORMAT', format: ledger.saveFormat });
     setMessage('Scanning the previous source before retry.');
     await startScan(ledger.sourcePath);
   };
@@ -257,9 +258,9 @@ export function ImportResumeView({ tone = 'panel' }: ImportResumeViewProps) {
   };
 
   const handleRetry = async () => {
-    if (retryDisabled) return;
+    if (retryDisabled || !ledger) return;
     setMessage('Retrying failed and pending files.');
-    await startImport({ retryFailed: true });
+    await startImport({ retryFailed: true, expectedRecoveryLedgerId: ledger.id });
     await refreshLedger();
   };
 
@@ -347,7 +348,7 @@ export function ImportResumeView({ tone = 'panel' }: ImportResumeViewProps) {
 
       {!currentSessionMatches && summary.actionableCount > 0 && (
         <p className="mt-2 text-[10px] text-yellow-500">
-          Restore this source and destination before retrying so the recovery pass uses the same paths.
+          Restore this source, destination and output format before retrying.
         </p>
       )}
       {summary.actionableCount === 0 && (
@@ -379,7 +380,7 @@ export function ImportResumeView({ tone = 'panel' }: ImportResumeViewProps) {
           onClick={handleRetry}
           disabled={retryDisabled}
           className="rounded bg-surface-raised px-2 py-1 text-[10px] text-red-300 hover:bg-red-500/10 disabled:cursor-not-allowed disabled:opacity-50"
-          title={currentSessionMatches ? summary.recoveryMessage : 'Restore the matching source and destination before retrying.'}
+          title={currentSessionMatches ? summary.recoveryMessage : 'Restore the matching source, destination and output format before retrying.'}
         >
           Retry Failed/Pending
         </button>

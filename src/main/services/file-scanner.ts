@@ -4,6 +4,7 @@ import { PHOTO_EXTENSIONS, VIDEO_EXTENSIONS } from '../../shared/types';
 import type { MediaFile } from '../../shared/types';
 import { parseExifDate, ensureGeneratedThumbnail, ensureEmbeddedThumbnail, ensureVideoThumbnail, isVideoThumbnailSupported, EXIFR_SUPPORTED, clearThumbnailMemCache, isSharpAvailable } from './exif-parser';
 import { JobController } from './job-controller';
+import type { FtpMirrorSelection } from './ftp-source';
 
 const BATCH_SIZE = 50;
 const FAST_THUMB_CONCURRENCY_MIN = 4;
@@ -46,6 +47,7 @@ export interface FileScanDiagnostics {
 
 export interface FileScanOptions {
   generateThumbnails?: boolean;
+  mirroredFiles?: FtpMirrorSelection;
   onDiagnostics?: (diagnostics: FileScanDiagnostics) => void;
 }
 
@@ -72,6 +74,7 @@ async function walkDirectory(
   files: MediaFile[],
   signal: AbortSignal,
   diagnostics: FileScanDiagnostics,
+  mirroredFiles?: FtpMirrorSelection,
 ): Promise<void> {
   if (signal.aborted) return;
 
@@ -98,7 +101,9 @@ async function walkDirectory(
     } else if (entry.isFile()) {
       const ext = path.extname(entry.name).toLowerCase();
       const type = getFileType(ext);
-      if (type) mediaEntries.push({ name: entry.name, fullPath, ext, type });
+      if (type && (!mirroredFiles || mirroredFiles.has(path.resolve(fullPath).normalize('NFC')))) {
+        mediaEntries.push({ name: entry.name, fullPath, ext, type });
+      }
     }
   }
 
@@ -116,6 +121,8 @@ async function walkDirectory(
         diagnostics.statFailures++;
         continue; // Skip files we can't stat
       }
+      const expected = mirroredFiles?.get(path.resolve(batch[j].fullPath).normalize('NFC'));
+      if (expected && (fileStat.size !== expected.size || fileStat.mtimeMs !== expected.modifiedAtMs)) continue;
       files.push({
         path: batch[j].fullPath,
         name: batch[j].name,
@@ -135,7 +142,7 @@ async function walkDirectory(
     await waitIfPaused(signal);
     await Promise.all(subdirectories
       .slice(index, index + DIRECTORY_WALK_CONCURRENCY)
-      .map((subdirectory) => walkDirectory(subdirectory, files, signal, diagnostics)));
+      .map((subdirectory) => walkDirectory(subdirectory, files, signal, diagnostics, mirroredFiles)));
   }
 }
 
@@ -173,7 +180,13 @@ export async function scanFiles(
     ratedFiles: 0,
     protectedFiles: 0,
   };
-  await walkDirectory(sourcePath, allFiles, signal, diagnostics);
+  await walkDirectory(sourcePath, allFiles, signal, diagnostics, options?.mirroredFiles);
+  if (!signal.aborted && options?.mirroredFiles && allFiles.length !== options.mirroredFiles.size) {
+    const message = 'The local FTP mirror changed or has missing files. Mirror the source again before importing.';
+    job.fail(message);
+    if (currentJob === job) currentJob = null;
+    throw new Error(message);
+  }
   diagnostics.filesFound = allFiles.length;
   options?.onDiagnostics?.({ ...diagnostics });
   if (signal.aborted) { job.cancel(); if (currentJob === job) currentJob = null; return 0; }
