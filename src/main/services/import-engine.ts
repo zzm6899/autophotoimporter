@@ -12,6 +12,7 @@ import { stopsToSafeMultiplier, getEffectiveExposureStops, hasWhiteBalanceAdjust
 import { JobController } from './job-controller';
 import { getSharpModule, isSharpAvailable } from './sharp-loader';
 import { psQuote } from './powershell-quote';
+import { MAX_COPY_LANES } from './io-threads';
 
 function execFileAsync(
   file: string,
@@ -2089,7 +2090,7 @@ export async function importFiles(
     }
   }
 
-  const importConcurrency = Math.min(resolveImportConcurrency(config), files.length);
+  const importConcurrency = Math.min(resolveImportConcurrency(config), MAX_COPY_LANES, files.length);
   await Promise.all(Array.from({ length: importConcurrency }, () => worker()));
 
   if (ftpMirrorActive && ftpUploads.length > 0 && config.ftpDestConfig && !signal.aborted) {

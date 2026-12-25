@@ -1,3 +1,4 @@
+import './services/io-threads'; // first: sizes libuv's pool before anything uses it
 import { ipcMain, dialog, shell, app, BrowserWindow, autoUpdater, protocol } from 'electron';
 import { readFile, writeFile, mkdir, open, rm, rename, statfs, readdir, stat, copyFile, chmod } from 'node:fs/promises';
 import { execFile, spawn } from 'node:child_process';

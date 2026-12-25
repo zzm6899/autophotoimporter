@@ -26,6 +26,7 @@
     "visual:smoke": "node scripts/visual-smoke.mjs",
     "fixtures:smoke": "node scripts/generate-smoke-fixtures.mjs",
     "bench:smoke": "node scripts/bench-smoke.mjs",
+    "bench:pipeline": "node scripts/bench-pipeline.mjs",
     "bench:ai": "node scripts/bench-ai-models.mjs",
     "bench:detectors": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --experimental-strip-types scripts/eval-detector-candidates.mjs",
     "release:manifest": "node scripts/release-manifest.mjs",
