@@ -1,6 +1,28 @@
 import { describe, expect, it } from 'vitest';
-import { alignBestOfBatchOffset, bestOfAutomaticDecision, formatFaceProviderSummary, getReviewStartTarget, getSelectedReviewStartTarget, hasPendingVisualHashInput, isJpegFamilyPhoto, isRawFilterPhoto, nextOptionalReviewFeatureFailure, planTerminalReviewGrouping, reconcileOptionalReviewFeatureAvailability, shouldFinalizeFaceAnalysisFailure, shouldOpenBestOfSelectionPanel, shouldQueueVisibleImportablePaths, shouldRunOnnxForReview, sliceBestOfBatchPathPage, summarizeBestOfBatchPage, summarizeReviewFlowHealth, summarizeReviewFlowNextStep } from '../ThumbnailGrid';
+import { alignBestOfBatchOffset, bestOfAutomaticDecision, formatFaceProviderSummary, getReviewStartTarget, getSelectedReviewStartTarget, hasPendingVisualHashInput, isJpegFamilyPhoto, isRawFilterPhoto, normalizeFaceEngineBoxes, nextOptionalReviewFeatureFailure, planTerminalReviewGrouping, reconcileOptionalReviewFeatureAvailability, shouldFinalizeFaceAnalysisFailure, shouldOpenBestOfSelectionPanel, shouldQueueVisibleImportablePaths, shouldRunOnnxForReview, sliceBestOfBatchPathPage, summarizeBestOfBatchPage, summarizeReviewFlowHealth, summarizeReviewFlowNextStep } from '../ThumbnailGrid';
 import type { MediaFile } from '../../../shared/types';
+
+describe('normalizeFaceEngineBoxes', () => {
+  const box = { x: 0.1, y: 0.1, width: 0.2, height: 0.2, eyeScore: 2, eyeSharpness: 0.6 };
+
+  it('keeps the eye classifier verdict and its confidence', () => {
+    expect(normalizeFaceEngineBoxes([{ ...box, eyeState: 'closed', eyeOpenConfidence: 0.08 }])[0])
+      .toMatchObject({ eyeState: 'closed', eyeOpenConfidence: 0.08, eyeScore: 2, eyeSharpness: 0.6 });
+  });
+
+  it('drops malformed eye verdicts so they stay neutral', () => {
+    const [invalidState, invalidConfidence, legacy] = normalizeFaceEngineBoxes([
+      { ...box, eyeState: 'shut' as never, eyeOpenConfidence: 0.1 },
+      { ...box, eyeState: 'open', eyeOpenConfidence: Number.NaN },
+      box,
+    ]);
+    expect(invalidState).not.toHaveProperty('eyeState');
+    expect(invalidState).not.toHaveProperty('eyeOpenConfidence');
+    expect(invalidConfidence.eyeState).toBe('open');
+    expect(invalidConfidence).not.toHaveProperty('eyeOpenConfidence');
+    expect(legacy).not.toHaveProperty('eyeState');
+  });
+});
 
 describe('face provider status', () => {
   it('names the promoted detectors, their providers, and observed SSD fallback rate', () => {

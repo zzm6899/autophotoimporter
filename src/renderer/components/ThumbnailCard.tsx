@@ -1,6 +1,7 @@
 import { memo, useRef, useEffect, useState } from 'react';
 import { EyeOff } from 'lucide-react';
 import type { MediaFile } from '../../shared/types';
+import { summarizeEyeState } from '../../shared/eye-state';
 import { orientationTransform } from '../utils/orientation';
 import { formatFileSize, formatExposure } from '../utils/formatters';
 import { buildPreviewExposureFilter, buildPreviewWhiteBalanceFilter, clampStops } from '../../shared/exposure';
@@ -79,19 +80,6 @@ function mediaPersonCount(file: MediaFile): number {
   return file.personBoxes?.length ?? file.personCount ?? 0;
 }
 
-/**
- * Prominent faces the eye classifier confidently calls closed. Small background
- * faces and coin-toss verdicts never flag a photo.
- */
-export function closedEyeFaces(boxes: MediaFile['faceBoxes']): { closed: number; people: number } {
-  if (!boxes || boxes.length === 0) return { closed: 0, people: 0 };
-  const largest = boxes.reduce((best, box) => Math.max(best, box.width * box.height), 0);
-  const people = boxes.filter((box) => box.width * box.height >= largest * 0.2);
-  const closed = people.filter((box) => box.eyeState === 'closed' &&
-    (typeof box.eyeOpenConfidence !== 'number' || box.eyeOpenConfidence <= 0.35));
-  return { closed: closed.length, people: people.length };
-}
-
 function groupPhotoBadge(file: MediaFile): { label: string; className: string; title: string } | null {
   if (file.type !== 'photo') return null;
   const faces = mediaFaceCount(file);
@@ -137,7 +125,7 @@ function ThumbnailCardInner({
   const faceCount = mediaFaceCount(file);
   const personCount = mediaPersonCount(file);
   const groupBadge = groupPhotoBadge(file);
-  const eyes = closedEyeFaces(file.faceBoxes);
+  const eyes = summarizeEyeState(file);
   const showFaceGroupButton = !!file.faceGroupId && (focused || selected);
   const whiteBalanceMarked = !!file.whiteBalanceAdjustment || !!whiteBalancePreview;
   const exposureMarked = !!file.normalizeToAnchor || Math.abs(file.exposureAdjustmentStops ?? 0) >= 0.01 || whiteBalanceMarked;

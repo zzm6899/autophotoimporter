@@ -637,18 +637,27 @@ function faceMatchFingerprint(files: MediaFile[], enabled: boolean): string {
   return `${count}:${(hash >>> 0).toString(36)}`;
 }
 
-function normalizeFaceEngineBoxes(boxes: Array<{ x: number; y: number; width: number; height: number; score?: number; eyeScore?: number; eyeSharpness?: number }> | undefined): MediaFaceBox[] {
+/** Copies the engine's face evidence, dropping empty boxes and malformed eye verdicts. */
+export function normalizeFaceEngineBoxes(boxes: ReadonlyArray<MediaFaceBox> | undefined): MediaFaceBox[] {
   return (boxes ?? [])
     .filter((box) => box.width > 0 && box.height > 0)
-    .map((box) => ({
-      x: box.x,
-      y: box.y,
-      width: box.width,
-      height: box.height,
-      score: box.score,
-      eyeScore: box.eyeScore,
-      eyeSharpness: box.eyeSharpness,
-    }));
+    .map((box) => {
+      const next: MediaFaceBox = {
+        x: box.x,
+        y: box.y,
+        width: box.width,
+        height: box.height,
+        score: box.score,
+        eyeScore: box.eyeScore,
+        eyeSharpness: box.eyeSharpness,
+      };
+      if (box.eyeState === 'open' || box.eyeState === 'closed' || box.eyeState === 'unknown') {
+        next.eyeState = box.eyeState;
+        const confidence = box.eyeOpenConfidence;
+        if (typeof confidence === 'number' && confidence >= 0 && confidence <= 1) next.eyeOpenConfidence = confidence;
+      }
+      return next;
+    });
 }
 
 function clampUnit(value: number): number {
