@@ -54,6 +54,7 @@ vi.mock('exiftool-vendored', () => {
     exiftoolPath: vi.fn(async () => '/tmp/exiftool'),
     ExifTool: class {
       async read(): Promise<Record<string, unknown>> { return read(); }
+      async readRaw(): Promise<Record<string, unknown>> { return read(); }
     },
     __read: read,
   };
@@ -66,6 +67,7 @@ vi.mock('node:fs/promises', () => ({
   mkdir: vi.fn(),
   writeFile: vi.fn(),
   unlink: vi.fn(),
+  rename: vi.fn(),
 }));
 
 vi.mock('node:child_process', () => ({
@@ -295,6 +297,15 @@ describe('parseExifDate', () => {
 
     expect(result.rating).toBe(5);
     expect(result.isProtected).toBe(true);
+  });
+
+  it('does not mistake exposure or focus lock for a protected photo', async () => {
+    mockExifrParse.mockResolvedValue({ DateTimeOriginal: new Date('2024-06-15T14:30:00Z') });
+    mockStat.mockResolvedValue({ mode: 0o644, mtime: new Date(), mtimeMs: 5, size: 5 } as any);
+    mockExifToolRead.mockResolvedValue({ AELock: 'On', FocusLock: 'On' });
+    expect((await parseExifDate(makeFile())).isProtected).toBe(false);
+    mockExifToolRead.mockResolvedValue({ ImageLock: 'On' });
+    expect((await parseExifDate(makeFile({ path: '/photos/IMG_LOCK.jpg' }))).isProtected).toBe(true);
   });
 
   it('normalizes text EXIF orientation values', async () => {

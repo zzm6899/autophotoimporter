@@ -17,7 +17,7 @@ import { canAutoEjectAfterImport } from './services/auto-eject';
 import { writeLightroomHandoff } from './services/lightroom-handoff';
 import { ImportLedgerWriter, readLatestImportLedger as readLatestImportLedgerFile } from './services/import-ledger';
 import { isDuplicate } from './services/duplicate-detector';
-import { generatePreview, generatePreviewPayload, getThumbnailPayload, peekPreviewFile, getPreviewCacheDirectory, getRawPreviewQualitySetting, isSharpAvailable } from './services/exif-parser';
+import { generatePreview, generatePreviewPayload, getFullResolutionPayload, getPreviewWidthSetting, getThumbnailPayload, peekPreviewFile, getPreviewCacheDirectory, getRawPreviewQualitySetting, isSharpAvailable } from './services/exif-parser';
 import { checkForUpdate, fetchUpdateHistory, readLastKnownGoodUpdateMetadata } from './services/update-checker';
 import { probeFtp, mirrorFtp, readFtpMirrorSelection } from './services/ftp-source';
 import { activateLicenseInput, checkHostedLicenseStatus, validateLicenseKey } from './services/license';
@@ -1484,7 +1484,15 @@ async function acquireFaceSemaphore(gen: number, profile: FaceAnalysisProfile): 
 // IPC. Keep detail previews single-file and thumbnail previews bounded so UI
 // clicks, progress, and settings IPC are not starved by a preview burst.
 const previewActiveByVariant: Record<'preview' | 'detail', number> = { preview: 0, detail: 0 };
-const previewQueueByVariant: Record<'preview' | 'detail', Array<() => void>> = { preview: [], detail: [] };
+type QueuedPreview = { background: boolean; start: () => void };
+const previewQueueByVariant: Record<'preview' | 'detail', QueuedPreview[]> = { preview: [], detail: [] };
+
+function takeQueuedPreview(variant: 'preview' | 'detail'): (() => void) | undefined {
+  const queue = previewQueueByVariant[variant];
+  const wanted = queue.findIndex((entry) => !entry.background);
+  return queue.splice(Math.max(0, wanted), 1)[0]?.start;
+}
+
 const PREVIEW_CONCURRENCY_HARD_MAX = 12;
 // With sharp, detail decodes run on libvips worker threads instead of a
 // per-file process spawn, so a second in-flight detail preview no longer
@@ -1543,7 +1551,7 @@ function releasePreviewSlot(variant: 'preview' | 'detail'): void {
   previewActiveByVariant[variant] = Math.max(0, previewActiveByVariant[variant] - 1);
   if (previewQueueByVariant[variant].length > 0 && previewActiveByVariant[variant] < previewConcurrencyByVariant[variant]) {
     previewActiveByVariant[variant]++;
-    previewQueueByVariant[variant].shift()?.();
+    takeQueuedPreview(variant)?.();
   }
 }
 
@@ -1554,7 +1562,7 @@ function setPreviewConcurrency(n: number): void {
     previewActiveByVariant.preview < previewConcurrencyByVariant.preview
   ) {
     previewActiveByVariant.preview++;
-    previewQueueByVariant.preview.shift()?.();
+    takeQueuedPreview('preview')?.();
   }
 }
 
@@ -1573,20 +1581,20 @@ function getPreviewQueueDiagnostics(): AppDiagnosticsSnapshot['performance']['pr
   };
 }
 
-async function acquirePreviewSlot(variant: 'preview' | 'detail'): Promise<void> {
+async function acquirePreviewSlot(variant: 'preview' | 'detail', background: boolean): Promise<void> {
   if (previewActiveByVariant[variant] < previewConcurrencyByVariant[variant]) {
     previewActiveByVariant[variant]++;
     return;
   }
-  await new Promise<void>((resolve) => previewQueueByVariant[variant].push(resolve));
+  await new Promise<void>((resolve) => previewQueueByVariant[variant].push({ background, start: resolve }));
 }
 
 // URL served by the keptra-preview protocol. `v` embeds source identity and
 // the current preview quality so Chromium's HTTP cache naturally invalidates
 // when the file or quality changes.
-function previewProtocolUrl(filePath: string, variant: 'preview' | 'detail' | 'thumb'): string {
+function previewProtocolUrl(filePath: string, variant: 'preview' | 'detail' | 'full' | 'thumb'): string {
   const file = scannedFilesByPath.get(filePath);
-  const version = `${file?.size ?? 0}-${file?.sourceModifiedAtMs ?? 0}-q${getRawPreviewQualitySetting()}`;
+  const version = `${file?.size ?? 0}-${file?.sourceModifiedAtMs ?? 0}-q${getRawPreviewQualitySetting()}${variant === 'preview' ? `-w${getPreviewWidthSetting()}` : ''}`;
   return `${PREVIEW_PROTOCOL_SCHEME}://media/?path=${encodeURIComponent(filePath)}&variant=${variant}&v=${encodeURIComponent(version)}`;
 }
 
@@ -1616,13 +1624,22 @@ function registerPreviewProtocol(): void {
         const body = payload.kind === 'buffer' ? payload.buffer : await readFile(payload.diskPath);
         return new Response(new Uint8Array(body), { headers });
       }
-      const variant: 'preview' | 'detail' = variantParam === 'detail' ? 'detail' : 'preview';
+      if (variantParam === 'full') {
+        const payload = await getFullResolutionPayload(filePath);
+        if (!payload) return new Response('Full resolution unavailable', { status: 404 });
+        const body = payload.kind === 'buffer' ? payload.buffer : await readFile(payload.diskPath);
+        // Tens of megabytes per frame: do not let Chromium keep a copy.
+        return new Response(body as Uint8Array<ArrayBuffer>, { headers: { ...headers, 'Cache-Control': 'no-store' } });
+      }
+      const variant = variantParam === 'detail' || variantParam === 'card' ? variantParam : 'preview';
       // Cached on disk: serve immediately without taking a generation slot.
       const cachedPath = await peekPreviewFile(filePath, variant);
       if (cachedPath) {
         return new Response(new Uint8Array(await readFile(cachedPath)), { headers });
       }
-      const payload = await withPreviewSlot(variant, () => generatePreviewPayload(filePath, variant));
+      const payload = variant === 'card'
+        ? await withPreviewSlot('preview', () => generatePreviewPayload(filePath, variant), true)
+        : await withPreviewSlot(variant, () => generatePreviewPayload(filePath, variant));
       if (!payload) return new Response('Preview unavailable', { status: 404 });
       const body = payload.kind === 'buffer' ? payload.buffer : await readFile(payload.diskPath);
       return new Response(new Uint8Array(body), { headers });
@@ -1633,8 +1650,12 @@ function registerPreviewProtocol(): void {
   });
 }
 
-async function withPreviewSlot<T>(variant: 'preview' | 'detail', task: () => Promise<T>): Promise<T> {
-  await acquirePreviewSlot(variant);
+async function withPreviewSlot<T>(
+  variant: 'preview' | 'detail',
+  task: () => Promise<T>,
+  background = false,
+): Promise<T> {
+  await acquirePreviewSlot(variant, background);
   try {
     return await task();
   } finally {
@@ -2838,9 +2859,9 @@ export function registerIpcHandlers(): void {
     }
   });
 
-  handleIpc(IPC.SCAN_PREVIEW, async (_event, filePath: string, variant?: 'preview' | 'detail' | 'thumb', priority?: string) => {
+  handleIpc(IPC.SCAN_PREVIEW, async (_event, filePath: string, variant?: 'preview' | 'detail' | 'full' | 'thumb', priority?: string) => {
     if (typeof filePath !== 'string') return undefined;
-    if (variant !== undefined && variant !== 'preview' && variant !== 'detail' && variant !== 'thumb') return undefined;
+    if (variant !== undefined && variant !== 'preview' && variant !== 'detail' && variant !== 'full' && variant !== 'thumb') return undefined;
     if (!scannedFilesByPath.has(filePath)) return undefined;
     if (variant === 'thumb') {
       // Grid-cell hydration: ensure the (cheap, embedded) thumbnail bytes are
@@ -2849,6 +2870,11 @@ export function registerIpcHandlers(): void {
       const payload = await getThumbnailPayload(filePath);
       if (!payload) return undefined;
       return { src: previewProtocolUrl(filePath, 'thumb') };
+    }
+    if (variant === 'full') {
+      // The protocol reads the source on demand; formats without a full-size
+      // image answer 404 and the renderer keeps the detail preview.
+      return { src: previewProtocolUrl(filePath, 'full') };
     }
     const requestedVariant = variant ?? 'preview';
     // Fast path: already cached on disk — hand back a protocol URL without
@@ -2859,8 +2885,8 @@ export function registerIpcHandlers(): void {
     // navigation never waits behind queued background warms. generatePreview
     // deduplicates in flight, so overcommit is bounded by navigation speed.
     const payload = await measurePerformance(`preview.${requestedVariant}`, () => priority === 'high'
-      ? generatePreviewPayload(filePath, requestedVariant)
-      : withPreviewSlot(requestedVariant, () => generatePreviewPayload(filePath, requestedVariant)));
+      ? generatePreviewPayload(filePath, requestedVariant, true)
+      : withPreviewSlot(requestedVariant, () => generatePreviewPayload(filePath, requestedVariant), priority === 'low'));
     if (!payload) return undefined;
     if (payload.kind === 'file' || payload.persisted) {
       return { src: previewProtocolUrl(filePath, requestedVariant) };

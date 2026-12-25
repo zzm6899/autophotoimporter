@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, useMemo } from 'react';
 import type { MediaFile } from '../../shared/types';
 import { buildExposure } from '../utils/formatters';
-import { decodeImage, getCachedPreview } from '../utils/previewCache';
+import { canvasSafeCrossOrigin, decodeImage, getCachedPreview } from '../utils/previewCache';
 import { buildPreviewExposureFilter, buildPreviewWhiteBalanceFilter } from '../../shared/exposure';
 import { bestShotScore } from '../../shared/review';
 import { buildAiBadges, buildAiReasons } from '../utils/aiReasons';
@@ -37,6 +37,7 @@ export function CompareView({
   const [drawerPath, setDrawerPath] = useState<string | null>(null);
   const gridRef = useRef<HTMLDivElement>(null);
   const loadedRef = useRef(new Set<string>());
+  const [details, setDetails] = useState<Record<string, string | undefined>>({});
   const bestPath = useMemo(() => {
     const ranked = visible
       .filter((file) => file.type === 'photo' && file.pick !== 'rejected')
@@ -69,10 +70,27 @@ export function CompareView({
       loadedRef.current.add(file.path);
       void getCachedPreview(file.path, 'preview', 'high').then(async (preview) => {
         if (preview) await decodeImage(preview).catch(() => undefined);
+        else loadedRef.current.delete(file.path); // allow a retry when shown again
         setPreviews((p) => ({ ...p, [file.path]: preview }));
-      }).catch(() => undefined);
+      }).catch(() => { loadedRef.current.delete(file.path); });
     }
   }, [visible]); // previews removed from deps — loadedRef prevents duplicate fetches
+
+  // Comparing focus needs more pixels than a fitted preview holds.
+  const zoomedIn = zoom >= 1.25;
+  useEffect(() => {
+    if (!zoomedIn) return;
+    let cancelled = false;
+    for (const file of visible) {
+      if (file.type !== 'photo') continue;
+      void getCachedPreview(file.path, 'detail', 'high').then(async (detail) => {
+        if (cancelled || !detail) return;
+        await decodeImage(detail);
+        if (!cancelled) setDetails((current) => ({ ...current, [file.path]: detail }));
+      }).catch(() => undefined);
+    }
+    return () => { cancelled = true; };
+  }, [visible, zoomedIn]);
 
   useEffect(() => {
     setDrawerPath((path) => (path && visible.some((file) => file.path === path) ? path : null));
@@ -95,11 +113,13 @@ export function CompareView({
         </div>
       )}
       {visible.map((file, index) => {
-        const src = previews[file.path] || file.thumbnail;
+        const src = (zoomedIn && details[file.path]) || previews[file.path] || file.thumbnail;
         const exposure = buildExposure(file);
         const aiBadges = buildAiBadges(file);
         const aiReasons = buildAiReasons(file);
         const drawerOpen = drawerPath === file.path;
+        // The floating pick/reject toolbar sits over the bottom row.
+        const underToolbar = visible.length <= 2 || index >= 2;
         const isAiWinner = file.path === bestPath && visible.length > 1;
         const isQueued = queuedPathSet.has(file.path);
         const queueDisabled = isQueued || file.pick === 'rejected';
@@ -116,6 +136,7 @@ export function CompareView({
           >
             {src ? (
               <img
+                crossOrigin={canvasSafeCrossOrigin(src)}
                 src={src}
                 alt={file.name}
                 className="max-w-full max-h-full object-contain transition-transform duration-100"
@@ -154,7 +175,7 @@ export function CompareView({
                 </span>
               ))}
             </div>
-            <div className="absolute left-2 right-2 bottom-2 flex items-center justify-between gap-2">
+            <div className={`absolute left-2 right-2 flex items-center justify-between gap-2 ${underToolbar ? 'bottom-14' : 'bottom-2'}`}>
               <span className="min-w-0 truncate text-[10px] font-mono text-white/85 bg-black/55 px-1.5 py-0.5 rounded">
                 {file.name}
               </span>
@@ -188,7 +209,7 @@ export function CompareView({
                 Why
               </button>
             </div>
-            <div className="absolute bottom-9 right-2 z-30 flex gap-1">
+            <div className={`absolute right-2 z-30 flex gap-1 ${underToolbar ? 'bottom-[5.25rem]' : 'bottom-9'}`}>
               {onPickWinner && (
                 <button
                   type="button"

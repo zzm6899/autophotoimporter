@@ -1,3 +1,4 @@
+import { useCardImage } from '../hooks/useCardImage';
 import { memo, useRef, useEffect, useState } from 'react';
 import { EyeOff } from 'lucide-react';
 import type { MediaFile } from '../../shared/types';
@@ -135,6 +136,7 @@ function ThumbnailCardInner({
   const imageFilter = [previewFilter, whiteBalanceFilter].filter(Boolean).join(' ') || undefined;
   const orientation = orientationTransform(file.orientation);
   const { containerRef, activeSrc } = useLazySrc(file.thumbnail, forceLoad || focused || selected);
+  const cardSrc = useCardImage(containerRef, file.type === 'photo' ? activeSrc : undefined) ?? activeSrc;
   const duplicateBadge = (file.duplicate || file.duplicateMemory) && !file.pick
     ? {
         label: file.duplicateMemory?.kind === 'same-visual'
@@ -183,7 +185,7 @@ function ThumbnailCardInner({
         <div ref={containerRef} className="aspect-[4/3] relative flex items-center justify-center">
           {activeSrc ? (
             <img
-              src={activeSrc}
+              src={cardSrc}
               alt={file.name}
               className="w-full h-full object-cover"
               decoding="async"

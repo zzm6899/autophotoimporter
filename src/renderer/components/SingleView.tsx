@@ -21,7 +21,8 @@ import {
 } from '../../shared/exposure';
 import { bestShotScore } from '../../shared/review';
 import { Histogram } from './Histogram';
-import { applyCanvasSafeCrossOrigin, decodeImage, getCachedPreview, hasCachedPreview } from '../utils/previewCache';
+import { applyCanvasSafeCrossOrigin, canvasSafeCrossOrigin, decodeImage, getCachedPreview, hasCachedPreview, peekDecodedPreview } from '../utils/previewCache';
+import { DETAIL_PREVIEW_WIDTH, focusLoadDelay, neededVariant, predictFrameSize, rememberFrameSize, type FrameSize, type LoadedPreview } from '../utils/previewFrame';
 import { orientationQuarterTurns, orientationTransform } from '../utils/orientation';
 import { buildAiReasons } from '../utils/aiReasons';
 import { getSourceFolderLabel } from '../utils/sourcePath';
@@ -37,7 +38,6 @@ interface SingleViewProps {
 const MIN_ZOOM = 1;
 const MAX_ZOOM = 5;
 const ZOOM_STEP = 0.008;
-const RAW_EXT_RE = /\.(nef|nrw|cr2|cr3|arw|raf|rw2|orf|dng|pef|srw)$/i;
 const EV_PRESETS = [-1, -0.33, 0, 0.33, 1] as const;
 const WB_PRESETS = [
   { label: 'Cool', kelvin: 4800, tint: -5 },
@@ -45,15 +45,46 @@ const WB_PRESETS = [
   { label: 'Warm', kelvin: 6500, tint: 5 },
 ] as const;
 
-function isRawPhoto(file: MediaFile) {
-  return file.type === 'photo' && RAW_EXT_RE.test(file.name || file.extension);
+// Longer than the gap between brisk key presses, so flicking spends its decode
+// time on the next photo rather than on extra pixels for this one.
+const DETAIL_DWELL_MS = 260;
+const SLOW_LOAD_NOTICE_MS = 500;
+
+interface LoadedPreviews {
+  preview?: LoadedPreview;
+  detail?: LoadedPreview;
+  full?: LoadedPreview;
+}
+
+interface ViewTransform { zoom: number; x: number; y: number }
+const FIT_VIEW: ViewTransform = { zoom: 1, x: 0, y: 0 };
+
+/** Change zoom while keeping the photo under `point` (from centre) in place. */
+function zoomAround(view: ViewTransform, zoom: number, point: { x: number; y: number }): ViewTransform {
+  if (zoom < 1.02) return FIT_VIEW;
+  const ratio = zoom / view.zoom;
+  return { zoom, x: point.x - (point.x - view.x) * ratio, y: point.y - (point.y - view.y) * ratio };
+}
+
+function decodedPreviews(filePath: string): LoadedPreviews {
+  return {
+    preview: peekDecodedPreview(filePath, 'preview'),
+    detail: peekDecodedPreview(filePath, 'detail'),
+  };
+}
+
+function faceBoxTitle(box: NonNullable<MediaFile['faceBoxes']>[number]): string {
+  if (box.eyeState === 'closed') return 'Eyes look closed';
+  if (box.eyeState === 'open') return 'Eyes look open';
+  if ((box.eyeScore ?? 0) >= 2) return 'Both eye regions have usable detail';
+  if (box.eyeScore === 1) return 'One eye region has usable detail';
+  return 'Face detected; eye detail is unclear';
 }
 
 export function SingleView({ file, files, index, total }: SingleViewProps) {
-  const [preview, setPreview] = useState<string | undefined>(undefined);
-  const [detailPreview, setDetailPreview] = useState<string | undefined>(undefined);
-  const [loading, setLoading] = useState(false);
-  const [loadError, setLoadError] = useState(false);
+  const [loaded, setLoaded] = useState<LoadedPreviews>(() => decodedPreviews(file.path));
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [slowLoad, setSlowLoad] = useState(false);
   const isPicked = file.pick === 'selected';
   const isRejected = file.pick === 'rejected';
   const {
@@ -105,34 +136,38 @@ export function SingleView({ file, files, index, total }: SingleViewProps) {
       ? file.exposureValue - anchor.exposureValue
       : undefined;
 
-  const [zoom, setZoom] = useState(1);
-  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [view, setView] = useState<ViewTransform>(FIT_VIEW);
+  const { zoom } = view;
   const [previewNormalized, setPreviewNormalized] = useState(false);
   const [holdOriginal, setHoldOriginal] = useState(false);
   const [manualQuarterTurns, setManualQuarterTurns] = useState(0);
   const [showViewOptions, setShowViewOptions] = useState(false);
   const [showEdits, setShowEdits] = useState(false);
   const [clipping, setClipping] = useState<{ highlights: number; shadows: number } | null>(null);
-  const [imageNatural, setImageNatural] = useState<{ width: number; height: number } | null>(null);
+  const [thumbNatural, setThumbNatural] = useState<FrameSize | null>(null);
   const [viewportSize, setViewportSize] = useState<{ width: number; height: number } | null>(null);
   const isDragging = useRef(false);
   const lastMouse = useRef({ x: 0, y: 0 });
   const containerRef = useRef<HTMLDivElement>(null);
-  const rawPreview = isRawPhoto(file);
+  const maxZoomRef = useRef(MAX_ZOOM);
   const sourceFolder = getSourceFolderLabel(selectedSource, file.path);
 
-  // Reset zoom/pan and preview toggle when file changes
-  useEffect(() => {
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
-    setPreviewNormalized(false);
+  // Reset per-photo state while rendering, not in an effect: an effect lets one
+  // frame through with the previous photo's pixels under the new photo's name.
+  const [viewedPath, setViewedPath] = useState(file.path);
+  if (viewedPath !== file.path) {
+    setViewedPath(file.path);
+    setLoaded(decodedPreviews(file.path));
+    setLoadFailed(false);
+    setSlowLoad(false);
+    setView(FIT_VIEW);
+    setPreviewNormalized(Math.abs(file.exposureAdjustmentStops ?? 0) >= 0.01);
     setHoldOriginal(false);
     setManualQuarterTurns(0);
     setShowEdits(false);
     setShowViewOptions(false);
-    setImageNatural(null);
-    setDetailPreview(undefined);
-  }, [file.path]);
+    setThumbNatural(null);
+  }
 
   useEffect(() => {
     if (Math.abs(file.exposureAdjustmentStops ?? 0) >= 0.01) {
@@ -159,7 +194,7 @@ export function SingleView({ file, files, index, total }: SingleViewProps) {
       if (e.code === 'Space') {
         e.preventDefault();
         setHoldOriginal(true);
-      } else if (e.altKey && e.key.toLowerCase() === 'r') {
+      } else if (e.altKey && e.code === 'KeyR') {
         e.preventDefault();
         setManualQuarterTurns((turns) => (turns + (e.shiftKey ? 3 : 1)) % 4);
       }
@@ -175,64 +210,34 @@ export function SingleView({ file, files, index, total }: SingleViewProps) {
     };
   }, []);
 
+  const hasPreview = !!loaded.preview;
   useEffect(() => {
+    // Counted for every photo, so flicking through cached ones is still rapid.
+    const delay = focusLoadDelay(performance.now());
+    if (hasPreview) return;
     let cancelled = false;
-    setPreview(undefined);
-    setLoading(!file.thumbnail);
-    setLoadError(false);
-
-    const timer = window.setTimeout(() => {
-      setLoading(true);
-      void getCachedPreview(file.path, 'preview', 'high').then(async (result) => {
+    const fail = () => {
+      if (!cancelled) setLoadFailed(true);
+    };
+    const load = () => {
+      void getCachedPreview(file.path, 'preview', 'high').then(async (src) => {
         if (cancelled) return;
-        if (result) {
-          try {
-            await decodeImage(result);
-          } catch {
-            // If decode fails, still hand the browser the source so the user
-            // gets whatever it can render instead of a permanent spinner.
-          }
-        }
-        if (!cancelled) {
-          setPreview(result);
-          setLoading(false);
-          setLoadError(!result && !file.thumbnail);
-        }
-      }).catch(() => {
-        if (!cancelled) {
-          setLoading(false);
-          setLoadError(!file.thumbnail);
-        }
-      });
-    }, hasCachedPreview(file.path, 'preview') ? 0 : (file.thumbnail ? (rawPreview ? 220 : 80) : 0));
-
+        if (!src) return fail();
+        const image = await decodeImage(src);
+        if (cancelled) return;
+        setLoaded((current) => ({ ...current, preview: { src, width: image.naturalWidth, height: image.naturalHeight } }));
+      }).catch(fail);
+    };
+    const timer = window.setTimeout(load, hasCachedPreview(file.path, 'preview') ? 0 : delay);
+    const notice = window.setTimeout(() => setSlowLoad(true), SLOW_LOAD_NOTICE_MS);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
+      window.clearTimeout(notice);
     };
-  }, [file.path, file.thumbnail, rawPreview]);
-
-  useEffect(() => {
-    // The quick preview gets pixels on screen promptly. Once it is visible,
-    // begin the 3840px detail pass in the background so opening an image does
-    // not require a zoom gesture before it becomes sharp. Zooming still
-    // starts the detail request immediately when the quick preview is absent.
-    if (!preview && zoom < 1.5) return;
-    if (detailPreview) return;
-    let cancelled = false;
-    void getCachedPreview(file.path, 'detail', 'high').then(async (result) => {
-      if (cancelled || !result) return;
-      try {
-        await decodeImage(result);
-      } catch {
-        // Keep the higher-res source even if eager decode fails.
-      }
-      if (!cancelled) setDetailPreview(result);
-    }).catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, [detailPreview, file.path, preview, zoom]);
+  // hasPreview is only the starting condition; its own change must not re-run this.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [file.path]);
 
   useEffect(() => {
     if (!file.thumbnail) return;
@@ -244,18 +249,26 @@ export function SingleView({ file, files, index, total }: SingleViewProps) {
     decoded. On slower laptops this makes detail navigation feel immediate,
     even when the platform preview converter takes a beat.
   */
-  const imageSrc = detailPreview || preview || file.thumbnail;
-  const showingThumbnailOnly = !!file.thumbnail && !preview && loading;
+  const sharpest = loaded.full ?? loaded.detail ?? loaded.preview;
+  const imageSrc = sharpest?.src ?? file.thumbnail;
+  const loading = !sharpest && !loadFailed;
+  const loadError = loadFailed && !imageSrc;
+  const showingThumbnailOnly = !!file.thumbnail && loading;
+  const frame = sharpest ?? predictFrameSize(file, thumbNatural);
+
+  const pointFromCentre = useCallback((clientX: number, clientY: number) => {
+    const rect = containerRef.current?.getBoundingClientRect();
+    return rect
+      ? { x: clientX - rect.left - rect.width / 2, y: clientY - rect.top - rect.height / 2 }
+      : { x: 0, y: 0 };
+  }, []);
 
   const handleWheel = useCallback((e: WheelEvent) => {
     e.preventDefault();
-    setZoom((z) => {
-      const factor = Math.exp(-e.deltaY * ZOOM_STEP);
-      const next = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, z * factor));
-      if (next < 1.02) { setPan({ x: 0, y: 0 }); return 1; }
-      return next;
-    });
-  }, []);
+    const point = pointFromCentre(e.clientX, e.clientY);
+    const factor = Math.exp(-e.deltaY * ZOOM_STEP);
+    setView((v) => zoomAround(v, Math.min(maxZoomRef.current, Math.max(MIN_ZOOM, v.zoom * factor)), point));
+  }, [pointFromCentre]);
 
   // Must be non-passive to call preventDefault and block browser scroll.
   useEffect(() => {
@@ -277,21 +290,18 @@ export function SingleView({ file, files, index, total }: SingleViewProps) {
     const dx = e.clientX - lastMouse.current.x;
     const dy = e.clientY - lastMouse.current.y;
     lastMouse.current = { x: e.clientX, y: e.clientY };
-    setPan((p) => ({ x: p.x + dx, y: p.y + dy }));
+    setView((v) => ({ ...v, x: v.x + dx, y: v.y + dy }));
   }, []);
 
   const handlePointerUp = useCallback(() => {
     isDragging.current = false;
   }, []);
 
-  const handleDoubleClick = useCallback(() => {
-    if (zoom > 1) {
-      setZoom(1);
-      setPan({ x: 0, y: 0 });
-    } else {
-      setZoom(2);
-    }
-  }, [zoom]);
+  const handleDoubleClick = useCallback((e: React.MouseEvent) => {
+    // Zoom to where the photographer clicked, usually a face away from centre.
+    const point = pointFromCentre(e.clientX, e.clientY);
+    setView((v) => (v.zoom > 1 ? FIT_VIEW : zoomAround(v, 2, point)));
+  }, [pointFromCentre]);
 
   const isZoomed = zoom > 1;
   const exposure = buildExposure(file);
@@ -333,19 +343,57 @@ export function SingleView({ file, files, index, total }: SingleViewProps) {
   const displayTransform = [orientation, manualRotation].filter(Boolean).join(' ') || undefined;
   const totalQuarterTurns = (orientationQuarterTurns(file.orientation) + manualQuarterTurns) % 4;
   const rotatedSwapsAxes = totalQuarterTurns === 1 || totalQuarterTurns === 3;
-  const fittedSize = imageNatural && viewportSize
+  const fittedSize = frame && viewportSize
     ? (() => {
         const availableWidth = Math.max(320, viewportSize.width - 24);
         const availableHeight = Math.max(240, viewportSize.height - 24);
         const fit = rotatedSwapsAxes
-          ? Math.min(availableHeight / imageNatural.width, availableWidth / imageNatural.height)
-          : Math.min(availableWidth / imageNatural.width, availableHeight / imageNatural.height);
+          ? Math.min(availableHeight / frame.width, availableWidth / frame.height)
+          : Math.min(availableWidth / frame.width, availableHeight / frame.height);
         return {
-          width: Math.max(1, Math.round(imageNatural.width * fit)),
-          height: Math.max(1, Math.round(imageNatural.height * fit)),
+          width: Math.max(1, Math.round(frame.width * fit)),
+          height: Math.max(1, Math.round(frame.height * fit)),
         };
       })()
     : null;
+  const fittedPhysicalWidth = (fittedSize?.width ?? 0) * (window.devicePixelRatio || 1);
+  // Only a source narrower than its request reveals the photo's true width.
+  const sourceWidth = loaded.full?.width
+    ?? (loaded.detail && loaded.detail.width < DETAIL_PREVIEW_WIDTH ? loaded.detail.width : undefined);
+  const trueSizeZoom = sourceWidth && fittedPhysicalWidth ? sourceWidth / fittedPhysicalWidth : undefined;
+  maxZoomRef.current = Math.max(MAX_ZOOM, trueSizeZoom ?? 0);
+  const nextVariant = neededVariant(fittedPhysicalWidth * zoom, loaded.preview, loaded.detail);
+  const fullLoaded = !!loaded.full;
+
+  // Fetch more pixels only when the screen can show them. On a 1080p panel the
+  // first preview is already sharp, and an unconditional 3840px pass per photo
+  // competed with loading the next one.
+  useEffect(() => {
+    if (!nextVariant || fullLoaded) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void getCachedPreview(file.path, nextVariant, 'high').then(async (src) => {
+        if (cancelled || !src) return;
+        // A 45MP bitmap is ~180MB, so it lives only as long as it is on screen.
+        const image = await decodeImage(src, { retain: nextVariant !== 'full' });
+        if (cancelled) return;
+        setLoaded((current) => ({
+          ...current,
+          [nextVariant]: { src, width: image.naturalWidth, height: image.naturalHeight },
+        }));
+      }).catch(() => undefined);
+    }, isZoomed ? 0 : DETAIL_DWELL_MS);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [file.path, fullLoaded, isZoomed, nextVariant]);
+
+  useEffect(() => {
+    if (sharpest) rememberFrameSize(file, sharpest);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [file.path, sharpest?.src]);
+
   const canPreviewAdjust = imageSrc && canPreviewNorm;
   const clippingRisk = Math.abs(previewStops) >= exposureMaxStops - 0.01 || brightnessMultiplier >= 2.25 || brightnessMultiplier <= 0.4;
   const aiReasons = buildAiReasons(file);
@@ -436,20 +484,27 @@ export function SingleView({ file, files, index, total }: SingleViewProps) {
       <div
         className={`relative max-h-full max-w-full ${isRejected ? 'opacity-40' : ''}`}
         style={{
-          transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+          transform: `translate(${view.x}px, ${view.y}px) scale(${zoom})`,
           transformOrigin: 'center center',
           transition: isDragging.current ? 'none' : 'transform 0.15s ease-out',
         }}
       >
         {imageSrc ? (
           <img
+            key={file.path}
+            // Must match decodeImage(): a CORS-mode mismatch makes Chromium
+            // ignore the decoded copy and fetch the preview again.
+            crossOrigin={canvasSafeCrossOrigin(imageSrc)}
+            // Previews are decoded before they get here, so painting them
+            // synchronously avoids a blank frame between photos.
+            decoding={loaded.full ? 'async' : 'sync'}
             src={imageSrc}
             alt={file.name}
-            className={fittedSize ? 'object-contain' : 'max-h-[calc(100vh-6rem)] max-w-full object-contain'}
+            className={fittedSize ? (sharpest ? 'object-contain' : 'object-cover') : 'max-h-[calc(100vh-6rem)] max-w-full object-contain'}
             draggable={false}
             onLoad={(event) => {
               const img = event.currentTarget;
-              setImageNatural({ width: img.naturalWidth || img.width, height: img.naturalHeight || img.height });
+              if (!sharpest) setThumbNatural({ width: img.naturalWidth || img.width, height: img.naturalHeight || img.height });
             }}
             style={{
               imageOrientation: 'none',
@@ -479,12 +534,7 @@ export function SingleView({ file, files, index, total }: SingleViewProps) {
           </div>
         )}
 
-        {loading && imageSrc && (
-          <div className="absolute left-3 top-3 z-20 rounded bg-black/65 px-2 py-1 text-[11px] text-white shadow">
-            Loading full preview...
-          </div>
-        )}
-        {showingThumbnailOnly && (
+        {showingThumbnailOnly && slowLoad && (
           <div className="absolute bottom-3 left-3 z-20 rounded bg-black/65 px-2 py-1 text-[11px] text-white/80 shadow">
             Quick preview
           </div>
@@ -582,8 +632,8 @@ export function SingleView({ file, files, index, total }: SingleViewProps) {
                 title={file.faceDetection === 'estimated'
                   ? 'Estimated face region'
                   : file.faceGroupId
-                    ? 'Show similar photos of this face'
-                    : (box.eyeScore ?? 0) >= 2 ? 'Both eye regions have usable detail' : (box.eyeScore ?? 0) === 1 ? 'One eye region has usable detail' : 'Face detected; eye detail is unclear'}
+                    ? `${faceBoxTitle(box)}. Show similar photos of this face`
+                    : faceBoxTitle(box)}
                 aria-label={file.faceGroupId ? 'Show similar photos of this face' : 'Face detected'}
               />
             ))}
@@ -597,7 +647,7 @@ export function SingleView({ file, files, index, total }: SingleViewProps) {
         )}
       </div>
 
-      {loading && file.thumbnail && (
+      {loading && slowLoad && file.thumbnail && (
         <div className="absolute top-3 right-3 flex items-center gap-1.5 bg-black/45 text-white/80 px-2 py-1 rounded z-30">
           <div className="w-3 h-3 border-[1.5px] border-text-muted border-t-text rounded-full animate-spin" />
           <span className="text-[10px]">Loading full preview</span>
@@ -620,7 +670,7 @@ export function SingleView({ file, files, index, total }: SingleViewProps) {
         </div>
       )}
 
-      {!isZoomed && imageSrc && !loading && (
+      {!isZoomed && imageSrc && !(loading && slowLoad) && (
         <div className="absolute top-3 right-3 z-20 flex max-w-[45vw] flex-wrap justify-end gap-1.5">
           <span className="rounded bg-black/65 px-2 py-1 text-[10px] font-mono text-white/90">
             {index + 1}/{total}
@@ -733,16 +783,6 @@ export function SingleView({ file, files, index, total }: SingleViewProps) {
 
       {!isZoomed && showHistogram && imageSrc && <Histogram src={imageSrc} filter={imageFilter} />}
 
-      {!isZoomed && imageSrc && (
-        <div
-          className="absolute bottom-11 left-3 z-20 max-w-[min(560px,calc(100vw-9rem))] rounded border border-white/10 bg-black/60 px-2 py-1 text-white/90 shadow backdrop-blur-sm"
-          title={file.path}
-        >
-          <div className="truncate text-[10px] font-mono font-semibold">{file.name}</div>
-          <div className="truncate text-[9px] font-mono text-white/60">{sourceFolder}</div>
-        </div>
-      )}
-
       {!isZoomed && (file.isProtected || (file.rating && file.rating > 0)) && (
         <div className="absolute top-3 left-3 flex items-center gap-1.5 z-20">
           {file.isProtected && (
@@ -767,200 +807,214 @@ export function SingleView({ file, files, index, total }: SingleViewProps) {
         </div>
       )}
 
-      {/* Metadata HUD — hidden when zoomed */}
-      {!isZoomed && showStats && (exposure || cameraName || typeof file.exposureValue === 'number') && (
-        <div className="absolute bottom-3 left-3 right-28 flex items-end justify-between gap-2 z-[5]">
-          <div className="flex items-center gap-1.5 flex-wrap">
-            {exposure && (
-              <span className="text-[9px] font-mono text-white bg-black/70 backdrop-blur-sm px-1.5 py-0.5 rounded">
-                {exposure}
-              </span>
-            )}
-            {typeof file.exposureValue === 'number' && (
-              <span
-                className="text-[9px] font-mono text-white bg-black/70 backdrop-blur-sm px-1.5 py-0.5 rounded"
-                title="EV100 — exposure value at ISO 100"
-              >
-                EV {file.exposureValue.toFixed(2)}
-              </span>
-            )}
-            {evDelta !== undefined && !isAnchor && (
-              <span
-                className={`text-[9px] font-mono px-1.5 py-0.5 rounded ${
-                  Math.abs(evDelta) < 0.17
-                    ? 'bg-emerald-500/30 text-emerald-300'
-                    : Math.abs(evDelta) < 1
-                    ? 'bg-yellow-500/30 text-yellow-300'
-                    : 'bg-red-500/30 text-red-300'
-                }`}
-                title={`Difference vs anchor (${anchor?.name})`}
-              >
-                Δ {formatEVDelta(evDelta)}
-              </span>
-            )}
-            {matchCorrection !== undefined && (
-              <span
-                className={`text-[9px] font-mono px-1.5 py-0.5 rounded ${
-                  Math.abs(matchCorrection) < 0.17
-                    ? 'bg-emerald-500/30 text-emerald-300'
-                    : Math.abs(matchCorrection) < 1
-                    ? 'bg-sky-500/25 text-sky-200'
-                    : 'bg-orange-500/25 text-orange-200'
-                }`}
-                title={`Exposure correction needed to match anchor (${anchor?.name}) on import`}
-              >
-                Match {formatEVDelta(matchCorrection)}
-              </span>
-            )}
-            {Math.abs(manualStops) >= 0.01 && (
-              <span className="text-[9px] font-mono text-sky-300 bg-sky-500/30 px-1.5 py-0.5 rounded" title="Manual exposure offset">
-                EV {manualStops > 0 ? '+' : ''}{manualStops.toFixed(2)}
-              </span>
-            )}
-            {previewWhiteBalance && (
-              <span className="text-[9px] font-mono text-cyan-200 bg-cyan-500/25 px-1.5 py-0.5 rounded" title={photoWhiteBalance ? 'Per-photo white balance override' : 'Bulk white balance preview'}>
-                WB {formatWhiteBalanceKelvin(previewWhiteBalance.temperature)} tint {previewWhiteBalance.tint > 0 ? '+' : ''}{previewWhiteBalance.tint}
-              </span>
-            )}
-            {clippingRisk && (
-              <span className="text-[9px] font-mono text-red-300 bg-red-500/30 px-1.5 py-0.5 rounded">
-                clipping risk
-              </span>
-            )}
-            {clipping && (clipping.highlights > 0.5 || clipping.shadows > 0.5) && (
-              <span
-                className={`text-[9px] font-mono px-1.5 py-0.5 rounded ${
-                  clipping.highlights > 3 || clipping.shadows > 6
-                    ? 'text-red-300 bg-red-500/30'
-                    : 'text-yellow-300 bg-yellow-500/30'
-                }`}
-                title="Estimated clipped pixels in the current preview after EV adjustment"
-              >
-                clip H{clipping.highlights.toFixed(1)}% S{clipping.shadows.toFixed(1)}%
-              </span>
-            )}
-            {isAnchor && (
-              <span className="text-[9px] font-mono text-blue-300 bg-blue-500/30 px-1.5 py-0.5 rounded">
-                Exposure anchor
-              </span>
-            )}
-            {typeof file.exposureValue === 'number' && (
-              <button
-                type="button"
-                onClick={() => {
-                  if (isAnchor) {
-                    dispatch({ type: 'CLEAR_EXPOSURE_ANCHOR' });
-                  } else {
-                    dispatch({ type: 'SET_EXPOSURE_ANCHOR', path: file.path });
-                  }
-                }}
-                className="text-[9px] font-mono text-white/80 hover:text-white bg-black/70 backdrop-blur-sm hover:bg-black/80 px-1.5 py-0.5 rounded"
-                title={isAnchor
-                  ? 'Clear the exposure anchor and reset all normalization flags'
-                  : normalizeExposure
-                    ? 'Use this shot as the exposure anchor — others will be matched to it on import'
-                    : 'Set as exposure anchor (enable Normalize Exposure in the Output panel to apply on import)'}
-              >
-                {isAnchor ? 'Clear anchor' : 'Set as anchor'}
-              </button>
-            )}
-            {typeof file.exposureValue === 'number' && !isAnchor && anchorHasEV && (
-              <button
-                type="button"
-                onClick={() =>
-                  dispatch({
-                    type: 'SET_NORMALIZE_TO_ANCHOR',
-                    filePaths: [file.path],
-                    value: !file.normalizeToAnchor,
-                  })
-                }
-                className={`text-[9px] font-mono px-1.5 py-0.5 rounded ${
-                  file.normalizeToAnchor
-                    ? 'bg-orange-500/30 text-orange-300 hover:bg-orange-500/40'
-                    : 'text-white/80 bg-black/70 backdrop-blur-sm hover:bg-black/80 hover:text-orange-300'
-                }`}
-                title={file.normalizeToAnchor
-                  ? 'Remove: exposure will NOT be normalized to anchor on import'
-                  : saveFormat === 'original'
-                    ? 'Mark to normalize exposure to anchor (requires a transcoding save format)'
-                    : `Normalize this file's exposure to match the anchor on import`}
-              >
-                {file.normalizeToAnchor ? '⊖ Normalize' : '⊕ Normalize'}
-              </button>
-            )}
-            {canPreviewAdjust && (
-              <button
-                type="button"
-                onClick={() => setPreviewNormalized((v) => !v)}
-                className={`text-[9px] font-mono px-1.5 py-0.5 rounded ${
-                  previewNormalized
-                    ? 'bg-sky-500/30 text-sky-300 hover:bg-sky-500/40'
-                    : 'text-white/80 bg-black/70 backdrop-blur-sm hover:bg-black/80 hover:text-sky-300'
-                }`}
-                title={previewNormalized
-                  ? `Previewing anchor match (${formatEVDelta(normalizedEvDelta)}). Hold Space for original`
-                  : `Preview the anchor-match correction (${formatEVDelta(normalizedEvDelta)}). Manual EV remains live.`}
-              >
-                {previewNormalized ? (holdOriginal ? 'Original' : 'Previewing Match') : 'Preview Match'}
-              </button>
-            )}
-            {typeof file.reviewScore === 'number' && (
-              <span
-                className={`text-[9px] font-mono px-1.5 py-0.5 rounded ${
-                  file.reviewScore >= 70
-                    ? 'bg-yellow-500/30 text-yellow-300'
-                    : file.blurRisk === 'high'
-                      ? 'bg-red-500/30 text-red-300'
-                      : 'bg-black/55 text-white/90'
-                }`}
-                title={file.reviewReasons?.join(', ') || 'Smart review score'}
-              >
-                Score {file.reviewScore}
-              </span>
-            )}
-          {file.visualGroupId && (
-            <span className="text-[9px] font-mono text-blue-300 bg-blue-500/30 px-1.5 py-0.5 rounded" title={file.visualGroupId}>
-              Similar {file.visualGroupSize ?? 0}
-            </span>
+      {/* File name and metadata, hidden when zoomed. One stack so wrapped chips
+          push the name up, raised clear of the floating pick/reject toolbar. */}
+      {!isZoomed && (
+        <div className="pointer-events-none absolute bottom-14 left-3 right-3 z-[5] flex flex-col items-start gap-1.5">
+          {imageSrc && (
+            <div
+              className="pointer-events-auto max-w-[min(560px,100%)] rounded border border-white/10 bg-black/60 px-2 py-1 text-white/90 shadow backdrop-blur-sm"
+              title={file.path}
+            >
+              <div className="truncate text-[10px] font-mono font-semibold">{file.name}</div>
+              <div className="truncate text-[9px] font-mono text-white/60">{sourceFolder}</div>
+            </div>
           )}
-            {file.faceGroupId && (
-              <span className="text-[9px] font-mono text-violet-300 bg-violet-500/30 px-1.5 py-0.5 rounded" title={file.faceGroupId}>
-                Face group {file.faceGroupSize ?? 0}
-              </span>
-            )}
-            {file.faceCount ? (
-              <span className="text-[9px] font-mono text-emerald-300 bg-emerald-500/30 px-1.5 py-0.5 rounded" title="Local face detection signal">
-                Face {file.faceCount}
-              </span>
-            ) : null}
-            {file.personCount ? (
-              <span className="text-[9px] font-mono text-sky-300 bg-sky-500/30 px-1.5 py-0.5 rounded" title="ONNX person/body detection signal">
-                Person {file.personCount}
-              </span>
-            ) : null}
-            {typeof file.subjectSharpnessScore === 'number' && (
-              <span className="text-[9px] font-mono text-yellow-300 bg-yellow-500/30 px-1.5 py-0.5 rounded" title={file.subjectReasons?.join(', ') || 'Subject focus score'}>
-                Subject {file.subjectSharpnessScore}
-              </span>
-            )}
-          </div>
-          <div className="flex items-center gap-1.5">
-            {cameraName && (
-              <span className="text-[9px] font-mono text-white bg-black/70 backdrop-blur-sm px-1.5 py-0.5 rounded pointer-events-none">
-                {cameraName}
-              </span>
-            )}
-            {(file.locationName || file.gps) && (
-              <span
-                className="text-[9px] font-mono text-white bg-black/70 backdrop-blur-sm px-1.5 py-0.5 rounded pointer-events-none"
-                title={file.gps ? `${file.gps.latitude.toFixed(5)}, ${file.gps.longitude.toFixed(5)}${file.gps.altitude != null ? ` · ${Math.round(file.gps.altitude)} m` : ''}` : undefined}
-              >
-                {file.locationName
-                  ? `📍 ${file.locationName}`
-                  : `${file.gps!.latitude.toFixed(4)}, ${file.gps!.longitude.toFixed(4)}`}
-              </span>
-            )}
-          </div>
+          {showStats && (exposure || cameraName || typeof file.exposureValue === 'number') && (
+            <div className="pointer-events-auto flex w-full items-end justify-between gap-2">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {exposure && (
+                  <span className="text-[9px] font-mono text-white bg-black/70 backdrop-blur-sm px-1.5 py-0.5 rounded">
+                    {exposure}
+                  </span>
+                )}
+                {typeof file.exposureValue === 'number' && (
+                  <span
+                    className="text-[9px] font-mono text-white bg-black/70 backdrop-blur-sm px-1.5 py-0.5 rounded"
+                    title="EV100 — exposure value at ISO 100"
+                  >
+                    EV {file.exposureValue.toFixed(2)}
+                  </span>
+                )}
+                {evDelta !== undefined && !isAnchor && (
+                  <span
+                    className={`text-[9px] font-mono px-1.5 py-0.5 rounded ${
+                      Math.abs(evDelta) < 0.17
+                        ? 'bg-emerald-500/30 text-emerald-300'
+                        : Math.abs(evDelta) < 1
+                        ? 'bg-yellow-500/30 text-yellow-300'
+                        : 'bg-red-500/30 text-red-300'
+                    }`}
+                    title={`Difference vs anchor (${anchor?.name})`}
+                  >
+                    Δ {formatEVDelta(evDelta)}
+                  </span>
+                )}
+                {matchCorrection !== undefined && (
+                  <span
+                    className={`text-[9px] font-mono px-1.5 py-0.5 rounded ${
+                      Math.abs(matchCorrection) < 0.17
+                        ? 'bg-emerald-500/30 text-emerald-300'
+                        : Math.abs(matchCorrection) < 1
+                        ? 'bg-sky-500/25 text-sky-200'
+                        : 'bg-orange-500/25 text-orange-200'
+                    }`}
+                    title={`Exposure correction needed to match anchor (${anchor?.name}) on import`}
+                  >
+                    Match {formatEVDelta(matchCorrection)}
+                  </span>
+                )}
+                {Math.abs(manualStops) >= 0.01 && (
+                  <span className="text-[9px] font-mono text-sky-300 bg-sky-500/30 px-1.5 py-0.5 rounded" title="Manual exposure offset">
+                    EV {manualStops > 0 ? '+' : ''}{manualStops.toFixed(2)}
+                  </span>
+                )}
+                {previewWhiteBalance && (
+                  <span className="text-[9px] font-mono text-cyan-200 bg-cyan-500/25 px-1.5 py-0.5 rounded" title={photoWhiteBalance ? 'Per-photo white balance override' : 'Bulk white balance preview'}>
+                    WB {formatWhiteBalanceKelvin(previewWhiteBalance.temperature)} tint {previewWhiteBalance.tint > 0 ? '+' : ''}{previewWhiteBalance.tint}
+                  </span>
+                )}
+                {clippingRisk && (
+                  <span className="text-[9px] font-mono text-red-300 bg-red-500/30 px-1.5 py-0.5 rounded">
+                    clipping risk
+                  </span>
+                )}
+                {clipping && (clipping.highlights > 0.5 || clipping.shadows > 0.5) && (
+                  <span
+                    className={`text-[9px] font-mono px-1.5 py-0.5 rounded ${
+                      clipping.highlights > 3 || clipping.shadows > 6
+                        ? 'text-red-300 bg-red-500/30'
+                        : 'text-yellow-300 bg-yellow-500/30'
+                    }`}
+                    title="Estimated clipped pixels in the current preview after EV adjustment"
+                  >
+                    clip H{clipping.highlights.toFixed(1)}% S{clipping.shadows.toFixed(1)}%
+                  </span>
+                )}
+                {isAnchor && (
+                  <span className="text-[9px] font-mono text-blue-300 bg-blue-500/30 px-1.5 py-0.5 rounded">
+                    Exposure anchor
+                  </span>
+                )}
+                {typeof file.exposureValue === 'number' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (isAnchor) {
+                        dispatch({ type: 'CLEAR_EXPOSURE_ANCHOR' });
+                      } else {
+                        dispatch({ type: 'SET_EXPOSURE_ANCHOR', path: file.path });
+                      }
+                    }}
+                    className="text-[9px] font-mono text-white/80 hover:text-white bg-black/70 backdrop-blur-sm hover:bg-black/80 px-1.5 py-0.5 rounded"
+                    title={isAnchor
+                      ? 'Clear the exposure anchor and reset all normalization flags'
+                      : normalizeExposure
+                        ? 'Use this shot as the exposure anchor — others will be matched to it on import'
+                        : 'Set as exposure anchor (enable Normalize Exposure in the Output panel to apply on import)'}
+                  >
+                    {isAnchor ? 'Clear anchor' : 'Set as anchor'}
+                  </button>
+                )}
+                {typeof file.exposureValue === 'number' && !isAnchor && anchorHasEV && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      dispatch({
+                        type: 'SET_NORMALIZE_TO_ANCHOR',
+                        filePaths: [file.path],
+                        value: !file.normalizeToAnchor,
+                      })
+                    }
+                    className={`text-[9px] font-mono px-1.5 py-0.5 rounded ${
+                      file.normalizeToAnchor
+                        ? 'bg-orange-500/30 text-orange-300 hover:bg-orange-500/40'
+                        : 'text-white/80 bg-black/70 backdrop-blur-sm hover:bg-black/80 hover:text-orange-300'
+                    }`}
+                    title={file.normalizeToAnchor
+                      ? 'Remove: exposure will NOT be normalized to anchor on import'
+                      : saveFormat === 'original'
+                        ? 'Mark to normalize exposure to anchor (requires a transcoding save format)'
+                        : `Normalize this file's exposure to match the anchor on import`}
+                  >
+                    {file.normalizeToAnchor ? '⊖ Normalize' : '⊕ Normalize'}
+                  </button>
+                )}
+                {canPreviewAdjust && (
+                  <button
+                    type="button"
+                    onClick={() => setPreviewNormalized((v) => !v)}
+                    className={`text-[9px] font-mono px-1.5 py-0.5 rounded ${
+                      previewNormalized
+                        ? 'bg-sky-500/30 text-sky-300 hover:bg-sky-500/40'
+                        : 'text-white/80 bg-black/70 backdrop-blur-sm hover:bg-black/80 hover:text-sky-300'
+                    }`}
+                    title={previewNormalized
+                      ? `Previewing anchor match (${formatEVDelta(normalizedEvDelta)}). Hold Space for original`
+                      : `Preview the anchor-match correction (${formatEVDelta(normalizedEvDelta)}). Manual EV remains live.`}
+                  >
+                    {previewNormalized ? (holdOriginal ? 'Original' : 'Previewing Match') : 'Preview Match'}
+                  </button>
+                )}
+                {typeof file.reviewScore === 'number' && (
+                  <span
+                    className={`text-[9px] font-mono px-1.5 py-0.5 rounded ${
+                      file.reviewScore >= 70
+                        ? 'bg-yellow-500/30 text-yellow-300'
+                        : file.blurRisk === 'high'
+                          ? 'bg-red-500/30 text-red-300'
+                          : 'bg-black/55 text-white/90'
+                    }`}
+                    title={file.reviewReasons?.join(', ') || 'Smart review score'}
+                  >
+                    Score {file.reviewScore}
+                  </span>
+                )}
+              {file.visualGroupId && (
+                <span className="text-[9px] font-mono text-blue-300 bg-blue-500/30 px-1.5 py-0.5 rounded" title={file.visualGroupId}>
+                  Similar {file.visualGroupSize ?? 0}
+                </span>
+              )}
+                {file.faceGroupId && (
+                  <span className="text-[9px] font-mono text-violet-300 bg-violet-500/30 px-1.5 py-0.5 rounded" title={file.faceGroupId}>
+                    Face group {file.faceGroupSize ?? 0}
+                  </span>
+                )}
+                {file.faceCount ? (
+                  <span className="text-[9px] font-mono text-emerald-300 bg-emerald-500/30 px-1.5 py-0.5 rounded" title="Local face detection signal">
+                    Face {file.faceCount}
+                  </span>
+                ) : null}
+                {file.personCount ? (
+                  <span className="text-[9px] font-mono text-sky-300 bg-sky-500/30 px-1.5 py-0.5 rounded" title="ONNX person/body detection signal">
+                    Person {file.personCount}
+                  </span>
+                ) : null}
+                {typeof file.subjectSharpnessScore === 'number' && (
+                  <span className="text-[9px] font-mono text-yellow-300 bg-yellow-500/30 px-1.5 py-0.5 rounded" title={file.subjectReasons?.join(', ') || 'Subject focus score'}>
+                    Subject {file.subjectSharpnessScore}
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5">
+                {cameraName && (
+                  <span className="text-[9px] font-mono text-white bg-black/70 backdrop-blur-sm px-1.5 py-0.5 rounded pointer-events-none">
+                    {cameraName}
+                  </span>
+                )}
+                {(file.locationName || file.gps) && (
+                  <span
+                    className="text-[9px] font-mono text-white bg-black/70 backdrop-blur-sm px-1.5 py-0.5 rounded pointer-events-none"
+                    title={file.gps ? `${file.gps.latitude.toFixed(5)}, ${file.gps.longitude.toFixed(5)}${file.gps.altitude != null ? ` · ${Math.round(file.gps.altitude)} m` : ''}` : undefined}
+                  >
+                    {file.locationName
+                      ? `📍 ${file.locationName}`
+                      : `${file.gps!.latitude.toFixed(4)}, ${file.gps!.longitude.toFixed(4)}`}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -1112,7 +1166,7 @@ export function SingleView({ file, files, index, total }: SingleViewProps) {
       {/* Zoom indicator */}
       {isZoomed && (
         <div className="absolute bottom-3 right-3 bg-black/60 text-white text-[10px] font-mono px-1.5 py-0.5 rounded z-20">
-          {Math.round(zoom * 100)}%
+          {Math.round(zoom * 100)}%{trueSizeZoom ? ` · ${Math.round((zoom / trueSizeZoom) * 100)}% of actual pixels` : ''}
         </div>
       )}
     </div>
