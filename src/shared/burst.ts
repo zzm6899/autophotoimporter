@@ -1,10 +1,12 @@
 import type { MediaFile } from './types';
+import { orderSameInstant } from './shot-groups';
 
 /**
  * Burst grouping heuristic.
  *
  * We consider two shots part of the same burst when they are:
- *   1) taken by the same known camera model (Make + Model when available), AND
+ *   1) taken by the same known camera model (Make + Model when available) and,
+ *      when the file name identifies one, the same photographer, AND
  *   2) within `windowSec` of the previous shot from that camera.
  *
  * Camera streams are clustered independently so interleaved photos from a
@@ -53,7 +55,8 @@ export function groupBursts(files: MediaFile[], opts: BurstOptions): MediaFile[]
     // camera bodies from the same manufacturer share the make field and would
     // be incorrectly merged into the same burst group.
     if (!model) return null;
-    return `${make}|${model}`;
+    // Two photographers on the same body model must not interleave.
+    return `${make}|${model}|${f.photographerCode ?? ''}`;
   };
 
   type Candidate = { file: MediaFile; idx: number; ts: number };
@@ -92,14 +95,18 @@ export function groupBursts(files: MediaFile[], opts: BurstOptions): MediaFile[]
   };
 
   for (const candidates of candidatesByCamera.values()) {
-    candidates.sort((a, b) => {
-      if (a.ts !== b.ts) return a.ts - b.ts;
-      // Tiebreak by path so the order is deterministic.
-      return a.file.path.localeCompare(b.file.path);
-    });
+    candidates.sort((a, b) => a.ts - b.ts);
+    // EXIF time is often whole seconds: order equal timestamps by file number.
+    const ordered: Candidate[] = [];
+    for (let start = 0; start < candidates.length;) {
+      let end = start + 1;
+      while (end < candidates.length && candidates[end].ts === candidates[start].ts) end++;
+      ordered.push(...orderSameInstant(candidates.slice(start, end)));
+      start = end;
+    }
 
     cluster = [];
-    for (const c of candidates) {
+    for (const c of ordered) {
       if (cluster.length === 0) {
         cluster.push(c);
         continue;
