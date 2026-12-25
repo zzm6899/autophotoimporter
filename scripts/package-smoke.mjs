@@ -338,6 +338,13 @@ if (process.env.PACKAGE_SMOKE_LAUNCH !== '0') {
   const launchManifest = JSON.parse(readFileSync(launchManifestPath, 'utf8'));
   manifest.launch.manifest = launchManifest;
   if (!launchManifest.ok) fail(`Launch smoke manifest reported failure: ${JSON.stringify(launchManifest)}`);
+  // Both have silent runtime fallbacks, so a broken package would otherwise pass.
+  if (launchManifest.faceModels?.eyeState?.available !== true) {
+    fail(`Packaged eye-state models did not load: ${JSON.stringify(launchManifest.faceModels?.eyeState)}`);
+  }
+  if (launchManifest.faceModels?.inferenceRuntime?.mode !== 'worker') {
+    fail(`Packaged inference is blocking the main thread: ${JSON.stringify(launchManifest.faceModels?.inferenceRuntime)}`);
+  }
 }
 const manifestPath = path.join(outDir, `package-smoke-${platform}-${arch}.json`);
 writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
