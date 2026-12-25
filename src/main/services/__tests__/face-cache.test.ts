@@ -461,6 +461,31 @@ describe('face-cache SQLite storage', () => {
     expect(cached?.hexEmbeddings).toEqual([embeddingHex]);
   });
 
+  it('round-trips eye state and carries it over only as a matched pair', async () => {
+    const first = analysisResult({ personDetection: true, eyeDetail: true }).result;
+    first.boxes = [
+      { x: 0.1, y: 0.1, width: 0.12, height: 0.18, score: 0.91, eyeState: 'closed', eyeOpenConfidence: 0.02 },
+      { x: 0.5, y: 0.1, width: 0.12, height: 0.18, score: 0.92, eyeState: 'open', eyeOpenConfidence: 0.97 },
+    ];
+    await setCachedFaceResult(imagePath, first, [], 'subjects');
+    await closeFaceCache();
+    const required = { analysisDepth: 'subjects' as const, personDetection: true, eyeDetail: true };
+    expect((await getCachedFaceResult(imagePath, required))?.result.boxes).toEqual(first.boxes);
+
+    const second = analysisResult({ personDetection: true, eyeDetail: true }).result;
+    second.boxes = [
+      { x: 0.11, y: 0.1, width: 0.12, height: 0.18, score: 0.94 },
+      { x: 0.5, y: 0.1, width: 0.12, height: 0.18, score: 0.93, eyeState: 'unknown' },
+    ];
+    await setCachedFaceResult(imagePath, second, [], 'subjects');
+    await closeFaceCache();
+    const boxes = (await getCachedFaceResult(imagePath, required))?.result.boxes;
+    expect(boxes?.[0]).toMatchObject({ score: 0.94, eyeState: 'closed', eyeOpenConfidence: 0.02 });
+    // A newer "unknown" must not inherit the older pass's confidence.
+    expect(boxes?.[1].eyeState).toBe('unknown');
+    expect(boxes?.[1].eyeOpenConfidence).toBeUndefined();
+  });
+
   it('keeps the newest detector set, transfers matched eye evidence, and suppresses jittered bodies', async () => {
     const first = analysisResult({ personDetection: true, eyeDetail: true }).result;
     first.boxes = [

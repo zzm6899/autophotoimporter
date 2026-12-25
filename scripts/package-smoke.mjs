@@ -236,8 +236,19 @@ if (packagedExperimentalDetectors.length > 0 && process.env.KEPTRA_PACKAGE_EXPER
   fail('Evaluation-only detector weights were packaged without KEPTRA_PACKAGE_EXPERIMENTAL_DETECTORS=1.');
 }
 const thirdPartyDir = path.join(resourcesDir, 'third_party');
-for (const notice of ['NOTICES.md', 'ONNX-Model-Zoo-MIT.txt', 'SFace-Apache-2.0.txt', 'UltraFace-MIT.txt', 'YuNet-MIT.txt']) {
+for (const notice of ['NOTICES.md', 'ONNX-Model-Zoo-MIT.txt', 'SFace-Apache-2.0.txt', 'UltraFace-MIT.txt', 'YuNet-MIT.txt', 'OCEC-MIT.txt']) {
   if (!existsSync(path.join(thirdPartyDir, notice))) fail(`Missing packaged third-party notice: ${notice}`);
+}
+// The eye-state pair ships beside its notices because models/ is download-only.
+const eyeStateModelDigests = {
+  'open_closed_eye_ocec_s.onnx': '9a346a08b256ad70725044cd2aa582858e108c6f45d42a9c3415afc604ba9b64',
+  'open_closed_eye_0001.onnx': '4daa100034482525a26c9afb9297c16580a531189e66e3d2b2ac7d32becfd593',
+};
+for (const [model, expected] of Object.entries(eyeStateModelDigests)) {
+  const modelPath = path.join(thirdPartyDir, model);
+  if (!existsSync(modelPath)) fail(`Missing packaged eye-state model: ${model}`);
+  const digest = createHash('sha256').update(readFileSync(modelPath)).digest('hex');
+  if (digest !== expected) fail(`Packaged eye-state model digest mismatch: ${model} (${digest})`);
 }
 const notices = readFileSync(path.join(thirdPartyDir, 'NOTICES.md'), 'utf8');
 for (const requiredNoticeToken of [
@@ -249,6 +260,8 @@ for (const requiredNoticeToken of [
   '3364a833d9b3b5ff16af08beb04b1832cb012033',
   'f12e12798e8314f7c074a6656816c048dcc95b7a',
   '510899a2a0adb8c25957915fd030d66dbd553919',
+  '4195c0305970decbdc2e9e6095824ac4baa8b1b8',
+  '2516e46a0b2d2633387f36fbb53f52cdf148f2ea',
   'WIDER FACE',
   'COCO',
   'opt-in',
@@ -265,6 +278,7 @@ for (const licenseCheck of [
   ['UltraFace-MIT.txt', 'Copyright (c) 2019 linzai'],
   ['SFace-Apache-2.0.txt', 'Apache License'],
   ['YuNet-MIT.txt', 'Permission is hereby granted'],
+  ['OCEC-MIT.txt', 'Katsuya Hyodo'],
 ]) {
   const licenseText = readFileSync(path.join(thirdPartyDir, licenseCheck[0]), 'utf8');
   if (!licenseText.includes(licenseCheck[1])) fail(`Third-party license text is incomplete: ${licenseCheck[0]}`);
@@ -277,7 +291,7 @@ const manifest = {
   appDir,
   resourcesDir,
   models: models.map((model) => ({ name: model, bytes: statSync(path.join(modelDir, model)).size })),
-  modelDigests: packagedModelDigests,
+  modelDigests: { ...packagedModelDigests, ...eyeStateModelDigests },
   preprocessWorkerDigest: looseWorkerDigest,
   experimentalDetectors: packagedExperimentalDetectors,
   onnxRuntime: {

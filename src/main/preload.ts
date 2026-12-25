@@ -415,6 +415,7 @@ const api = {
       avgInferenceMs?: number;
       cpuAvgInferenceMs?: number;
       dmlAvgInferenceMs?: number;
+      coremlAvgInferenceMs?: number;
       deviceId?: number;
       fallbackReason?: string;
     }>;
@@ -423,8 +424,8 @@ const api = {
       active: boolean;
       faceModel: string;
       personModel: string;
-      faceProvider?: 'cpu' | 'dml';
-      personProvider?: 'cpu' | 'dml';
+      faceProvider?: 'cpu' | 'dml' | 'coreml';
+      personProvider?: 'cpu' | 'dml' | 'coreml';
       faceRuns: number;
       personRuns: number;
       ssdFallbacks: number;
@@ -452,6 +453,7 @@ const api = {
       avgInferenceMs?: number;
       cpuAvgInferenceMs?: number;
       dmlAvgInferenceMs?: number;
+      coremlAvgInferenceMs?: number;
       deviceId?: number;
       fallbackReason?: string;
     }>;
@@ -478,6 +480,7 @@ const api = {
       avgInferenceMs?: number;
       cpuAvgInferenceMs?: number;
       dmlAvgInferenceMs?: number;
+      coremlAvgInferenceMs?: number;
       deviceId?: number;
       fallbackReason?: string;
     }>;

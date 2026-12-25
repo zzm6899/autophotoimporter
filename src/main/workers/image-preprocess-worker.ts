@@ -7,6 +7,7 @@ import {
   sharpOrientationOperations,
   sourcePixelOrientation,
 } from '../services/image-preprocess-plan';
+import { sampleFaceEyePatches } from '../services/eye-state';
 type ParentPort = {
   on(event: 'message', listener: (event: { data: WorkerRequest }) => void): void;
   postMessage(message: unknown): void;
@@ -27,6 +28,8 @@ interface WorkerRequest {
   includeNanoDetTensor?: boolean;
   includeYuNetTensor?: boolean;
   analysisMaxDimension?: number;
+  eyeFaces?: Array<Array<{ x: number; y: number }>>;
+  eyeDecodeDimension?: number;
   bitmapOrder: 'bgra' | 'rgba';
 }
 
@@ -256,6 +259,22 @@ async function yuNetTensor(
   };
 }
 
+async function facePatches(
+  root: ReturnType<typeof sharp>,
+  faces: Array<Array<{ x: number; y: number }>>,
+  dimension: number,
+): Promise<Array<Uint8Array | null>> {
+  const { data, info } = await root.clone()
+    .resize({ width: dimension, height: dimension, fit: 'inside', withoutEnlargement: true })
+    .toColourspace('srgb')
+    .removeAlpha()
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+  if (info.channels !== 3) throw new Error(`unexpected eye decode channels: ${info.channels}`);
+  const source = { data, width: info.width, height: info.height, channels: 3 as const, bgr: false };
+  return faces.map((landmarks) => sampleFaceEyePatches(source, landmarks));
+}
+
 async function prepare(request: WorkerRequest): Promise<void> {
   let currentStage = 'open';
   try {
@@ -319,8 +338,11 @@ async function prepare(request: WorkerRequest): Promise<void> {
     const yuNetPromise = plan.yuNet
       ? yuNetTensor(root, sourceWidth, sourceHeight)
       : Promise.resolve(undefined);
-    const [detectorRgb, surface, fastPerson, nanoDet, yuNet] = await Promise.all([
-      detectorPromise, surfacePromise, fastPersonPromise, nanoDetPromise, yuNetPromise,
+    const eyePatchesPromise = request.eyeFaces
+      ? facePatches(root, request.eyeFaces, Math.max(1024, Math.min(4096, request.eyeDecodeDimension ?? 2048)))
+      : Promise.resolve(undefined);
+    const [detectorRgb, surface, fastPerson, nanoDet, yuNet, eyePatches] = await Promise.all([
+      detectorPromise, surfacePromise, fastPersonPromise, nanoDetPromise, yuNetPromise, eyePatchesPromise,
     ]);
 
     currentStage = 'tensor-pack';
@@ -338,6 +360,7 @@ async function prepare(request: WorkerRequest): Promise<void> {
       ...(fastPerson ? { fastPerson } : {}),
       ...(nanoDet ? { nanoDet } : {}),
       ...(yuNet ? { yuNet } : {}),
+      ...(eyePatches ? { eyePatches } : {}),
     };
     currentStage = 'complete';
     stage(request, currentStage);

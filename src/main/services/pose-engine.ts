@@ -25,18 +25,17 @@ import { app } from 'electron';
 import { log } from '../logger';
 import type { PoseKeypoint, PoseKeypoints } from '../../shared/types';
 import { POSE_MODEL_IDENTITY } from './face-model-manifest';
+import { getOrtRuntime, type OrtModule } from './ort-runtime';
+import { coreMlCandidate, cpuThreadCount, createCoreMlGatedSession } from './inference-providers';
 
-type OrtModule = {
-  InferenceSession: { create: (modelPath: string, options: Record<string, unknown>) => Promise<any> };
-  Tensor: new (type: string, data: Int32Array | Float32Array | Uint8Array, dims: number[]) => any;
-};
 
 export async function createPoseInferenceSession(
   inferenceSession: OrtModule['InferenceSession'],
   modelPath: string,
   platform: NodeJS.Platform = process.platform,
+  gpuEnabled = true,
 ): Promise<any> {
-  const usesDirectMl = platform === 'win32';
+  const usesDirectMl = platform === 'win32' && gpuEnabled;
   const commonOptions = {
     graphOptimizationLevel: 'all',
     logSeverityLevel: 3,
@@ -66,22 +65,19 @@ export async function createPoseInferenceSession(
   }
 }
 
-let ort: OrtModule | null = null;
+const getOrt = getOrtRuntime;
 
-function getOrt(): OrtModule {
-  if (!ort) {
-    const { app: electronApp } = require('electron') as typeof import('electron');
-    if (electronApp.isPackaged) {
-      const ortPath = path.join(process.resourcesPath, 'onnxruntime-node', 'dist', 'index.js');
-      if (!existsSync(ortPath)) throw new Error(`onnxruntime-node not found at ${ortPath}`);
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      ort = require(ortPath) as OrtModule;
-    } else {
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      ort = require('onnxruntime-node') as OrtModule;
-    }
-  }
-  return ort;
+async function createMacPoseSession(runtime: OrtModule, modelFile: string): Promise<any> {
+  const gated = await createCoreMlGatedSession(runtime, modelFile, {
+    executionProviders: ['cpu'],
+    graphOptimizationLevel: 'all',
+    intraOpNumThreads: cpuThreadCount(),
+    logSeverityLevel: 3,
+  }, { type: 'int32', dims: [1, 256, 256, 3], scale: 255 });
+  log.info('[pose-engine] MoveNet provider:', gated.provider, JSON.stringify({
+    cpuAvgMs: gated.cpuAvgMs, coremlAvgMs: gated.coremlAvgMs, fallbackReason: gated.fallbackReason,
+  }));
+  return gated.session;
 }
 
 const POSE_INPUT = 256;
@@ -135,6 +131,7 @@ let sessionRuntime: PoseSessionRuntime | null = null;
 let loadPromise: Promise<boolean> | null = null;
 let poseLoadGeneration = 0;
 let poseEnabled = false;
+let gpuEnabledForPose = true;
 const POSE_INFERENCE_TIMEOUT_MS = 12_000;
 const POSE_RELEASE_TIMEOUT_MS = 2_000;
 
@@ -413,6 +410,13 @@ export function poseInferenceDiagnostics() {
   };
 }
 
+/** Honour the user's GPU setting; the next pose request reloads the session. */
+export function configurePoseGpuAcceleration(enabled: boolean): void {
+  if (gpuEnabledForPose === enabled) return;
+  gpuEnabledForPose = enabled;
+  if (sessionRuntime || loadPromise) void disposePoseEngine().catch(() => undefined);
+}
+
 export function configurePoseAnalysis(enabled: boolean): void {
   const changed = poseEnabled !== enabled;
   poseEnabled = enabled;
@@ -437,7 +441,11 @@ async function loadPoseSession(): Promise<boolean> {
     let loadedSession: any | null = null;
     try {
       const runtime = getOrt();
-      loadedSession = await createPoseInferenceSession(runtime.InferenceSession, modelFile);
+      loadedSession = coreMlCandidate(gpuEnabledForPose)
+        ? await createMacPoseSession(runtime, modelFile)
+        : await createPoseInferenceSession(
+          runtime.InferenceSession, modelFile, process.platform, gpuEnabledForPose,
+        );
       const loadedInputName = loadedSession.inputNames?.[0] ?? 'input';
       // MoveNet Thunder typically wants int32; some exports use uint8/float32.
       const meta = loadedSession.inputMetadata?.[0] ?? loadedSession.inputNames?.[0];

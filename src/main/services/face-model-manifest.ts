@@ -38,6 +38,22 @@ export const POSE_MODEL_IDENTITY: FaceModelIdentity = {
   sha256: '3dca9f6e5f8a64dc9935a5be06fd8bf81bf01e696c9c05c6f2a650e0a401b763',
 };
 
+/**
+ * Open/closed-eye classifier (OCEC-S) and its independent confirmation model.
+ * Both are tracked in third_party/ and shipped inside the application, so an
+ * app update delivers them without a download.
+ */
+export const EYE_STATE_MODEL_IDENTITIES: Record<'classifier' | 'confirmation', FaceModelIdentity> = {
+  classifier: {
+    fileName: 'open_closed_eye_ocec_s.onnx',
+    sha256: '9a346a08b256ad70725044cd2aa582858e108c6f45d42a9c3415afc604ba9b64',
+  },
+  confirmation: {
+    fileName: 'open_closed_eye_0001.onnx',
+    sha256: '4daa100034482525a26c9afb9297c16580a531189e66e3d2b2ac7d32becfd593',
+  },
+};
+
 // Bump for any change that can alter returned boxes, embeddings, poses, or
 // per-face quality signals even when the model files themselves are unchanged.
 export const FACE_PREPROCESSING_REVISION = [
@@ -53,15 +69,18 @@ export const FACE_PREPROCESSING_REVISION = [
   'movenet-singlepose-crop-letterbox-v2',
   'sports-pose-score-v2',
   'legacy-zero-evidence-fallback-v1',
+  'eye-state-confirmed-v1',
+  'group-face-tiles-v1',
 ].join('.');
 
 export const FACE_PIPELINE_FINGERPRINT = [
-  'face-pipeline-v7',
+  'face-pipeline-v8',
   FACE_PREPROCESSING_REVISION,
   ...(['detector', 'embedder', 'person'] as const).map((role) =>
     `${role}:${FACE_MODEL_IDENTITIES[role].sha256}`,
   ),
   `pose:${POSE_MODEL_IDENTITY.sha256}`,
+  `eye-state:${EYE_STATE_MODEL_IDENTITIES.classifier.sha256}:${EYE_STATE_MODEL_IDENTITIES.confirmation.sha256}`,
   PRODUCTION_FAST_DETECTOR_FINGERPRINT,
   `fast-face:${PRODUCTION_FAST_DETECTOR_MODELS.face.sha256}`,
   `fast-person:${PRODUCTION_FAST_DETECTOR_MODELS.person.sha256}`,

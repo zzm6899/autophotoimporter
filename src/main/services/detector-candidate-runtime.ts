@@ -25,7 +25,7 @@ interface OrtSession {
   release?(): Promise<void>;
 }
 
-interface OrtModule {
+export interface OrtModule {
   readonly InferenceSession: {
     create(modelPath: string, options: Record<string, unknown>): Promise<OrtSession>;
   };
@@ -49,11 +49,14 @@ const requireFromHere = createRequire(
     : path.join(process.cwd(), 'package.json'),
 );
 
-export type CandidateDetectorProvider = 'cpu' | 'dml';
+export type CandidateDetectorProvider = 'cpu' | 'dml' | 'coreml';
 
 export interface CandidateRuntimeOptions {
   /** Resolved DirectML adapter; undefined delegates to ORT's default adapter. */
   readonly dmlDeviceId?: number;
+  /** Application runtime; the offline evaluator loads its own when omitted. */
+  readonly ort?: OrtModule;
+  readonly intraOpThreads?: number;
 }
 
 export function candidateSessionOptions(
@@ -636,6 +639,7 @@ export class DetectorCandidateRuntime {
   readonly deviceId?: number;
   private readonly session: OrtSession;
   private readonly inputName: string;
+  private readonly runtime: OrtModule;
 
   private constructor(
     candidate: DetectorCandidateModel,
@@ -643,12 +647,14 @@ export class DetectorCandidateRuntime {
     deviceId: number | undefined,
     session: OrtSession,
     inputName: string,
+    runtime: OrtModule,
   ) {
     this.candidate = candidate;
     this.provider = provider;
     this.deviceId = deviceId;
     this.session = session;
     this.inputName = inputName;
+    this.runtime = runtime;
   }
 
   static async create(
@@ -661,14 +667,17 @@ export class DetectorCandidateRuntime {
       const detail = candidate.decoder === 'yolox-v1' ? 'YOLOX-S' : candidate.decoder;
       throw new Error(`${detail} decoding is not implemented; keep this candidate evaluation-only`);
     }
+    if (provider === 'coreml') {
+      throw new Error('CoreML detector sessions must pass the CPU agreement gate first');
+    }
     if (provider === 'dml' && process.platform !== 'win32') {
       throw new Error('DirectML detector evaluation is available only on Windows');
     }
     await assertVerifiedModelFile(candidate, modelPath);
-    const runtime = getOrt();
+    const runtime = options.ort ?? getOrt();
     const session = await runtime.InferenceSession.create(modelPath, candidateSessionOptions(
       provider,
-      requireFromHere('node:os').cpus().length,
+      options.intraOpThreads ?? requireFromHere('node:os').cpus().length,
       options,
     ));
     const inputName = session.inputNames?.[0];
@@ -678,8 +687,20 @@ export class DetectorCandidateRuntime {
     }
     return new DetectorCandidateRuntime(
       candidate, provider, provider === 'dml' ? options.dmlDeviceId : undefined,
-      session, inputName,
+      session, inputName, runtime,
     );
+  }
+
+  /** Adopt a session whose model file the caller has already digest-verified. */
+  static fromVerifiedSession(
+    candidate: DetectorCandidateModel,
+    provider: CandidateDetectorProvider,
+    session: OrtSession,
+    runtime: OrtModule,
+  ): DetectorCandidateRuntime {
+    const inputName = session.inputNames?.[0];
+    if (!inputName) throw new Error(`${candidate.id} session did not expose an input name`);
+    return new DetectorCandidateRuntime(candidate, provider, undefined, session, inputName, runtime);
   }
 
   async run(image: ImageInput): Promise<CandidateRunResult> {
@@ -741,8 +762,7 @@ export class DetectorCandidateRuntime {
       throw new Error(`${this.candidate.id} prepared tensor length does not match its manifest`);
     }
     const startedAt = now();
-    const runtime = getOrt();
-    const input = new runtime.Tensor('float32', prepared.data, prepared.dimensions);
+    const input = new this.runtime.Tensor('float32', prepared.data, prepared.dimensions);
     const raw = await this.session.run({ [this.inputName]: input });
     const inferredAt = now();
     const outputs = asFloatOutputs(raw);
