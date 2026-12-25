@@ -840,6 +840,10 @@ class JsonCatalogStore {
     await this.persist();
   }
 
+  async flush(): Promise<void> {
+    await this.persist();
+  }
+
   private async persist(): Promise<void> {
     const tempPath = `${this.catalogPath}.tmp`;
     await writeFile(tempPath, JSON.stringify(this.state, null, 2), 'utf8');
@@ -857,6 +861,9 @@ class SqliteCatalogStore {
   async open(): Promise<void> {
     this.db.exec(`
       PRAGMA journal_mode = WAL;
+      -- Rebuildable history on the main thread: WAL + NORMAL stays consistent
+      -- after a crash without an fsync per commit.
+      PRAGMA synchronous = NORMAL;
       PRAGMA foreign_keys = ON;
       CREATE TABLE IF NOT EXISTS media_files (
         source_path TEXT PRIMARY KEY,
@@ -905,7 +912,11 @@ class SqliteCatalogStore {
     return this.upsertMediaFilesSync(files, now, sessionId);
   }
 
-  upsertMediaFilesSync(files: MediaFile[], now: string, sessionId?: string): number {
+  async flush(): Promise<void> {
+    // Every upsert commits its own transaction.
+  }
+
+  upsertMediaFilesSync(files: MediaFile[], now: string, sessionId?: string, _persist = true): number {
     const select = this.db.prepare('SELECT * FROM media_files WHERE source_path = ?');
     const upsert = this.db.prepare(`
       INSERT INTO media_files (
@@ -1105,14 +1116,16 @@ class SqliteCatalogStore {
 
     const deleteImport = this.db.prepare('DELETE FROM import_outcomes WHERE id = ?');
     let removedImportOutcomes = 0;
-    const imports = this.getAllImportRecords();
+    // Check the disk before opening the transaction. Awaiting inside it let a
+    // scan or import write hit "transaction within a transaction" and roll the
+    // prune back underneath us.
+    const staleImportIds: number[] = [];
+    for (const record of this.getAllImportRecords()) {
+      if (await shouldPruneImportRecord(record)) staleImportIds.push(record.id);
+    }
     this.db.exec('BEGIN');
     try {
-      for (const record of imports) {
-        if (await shouldPruneImportRecord(record)) {
-          removedImportOutcomes += deleteImport.run(record.id).changes;
-        }
-      }
+      for (const id of staleImportIds) removedImportOutcomes += deleteImport.run(id).changes;
       this.db.exec('COMMIT');
     } catch (err) {
       this.db.exec('ROLLBACK');
@@ -1237,6 +1250,15 @@ function memoryMatchFromCandidate(candidate: CatalogDuplicateCandidate): Catalog
   };
 }
 
+// Above the 1,000-file cap on face-metadata writes, so those stay one atomic
+// step relative to a face-data purge.
+const CATALOG_YIELD_THRESHOLD = 1000;
+const CATALOG_SLICE_SIZE = 250;
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
 export class CatalogService {
   private constructor(
     private readonly store: CatalogStore,
@@ -1268,8 +1290,28 @@ export class CatalogService {
   }
 
   async upsertMediaFiles(files: MediaFile[], sessionId?: string): Promise<CatalogUpsertResult> {
-    const duplicateCandidates = await this.findDuplicateCandidates(files, { currentSessionId: sessionId });
-    const upserted = await this.store.upsertMediaFiles(files, this.now(), sessionId);
+    if (files.length <= CATALOG_YIELD_THRESHOLD) {
+      const duplicateCandidates = await this.findDuplicateCandidates(files, { currentSessionId: sessionId });
+      const upserted = await this.store.upsertMediaFiles(files, this.now(), sessionId);
+      return { upserted, duplicateCandidates };
+    }
+    // A whole card at once. SQLite runs on the main thread, so work in slices
+    // and let thumbnails and IPC through between them. All lookups come first:
+    // a card must not match its own freshly written rows.
+    const slices: MediaFile[][] = [];
+    for (let i = 0; i < files.length; i += CATALOG_SLICE_SIZE) slices.push(files.slice(i, i + CATALOG_SLICE_SIZE));
+    const duplicateCandidates: CatalogDuplicateCandidate[] = [];
+    for (const slice of slices) {
+      duplicateCandidates.push(...await this.findDuplicateCandidates(slice, { currentSessionId: sessionId }));
+      await yieldToEventLoop();
+    }
+    const now = this.now();
+    let upserted = 0;
+    for (const slice of slices) {
+      upserted += this.store.upsertMediaFilesSync(slice, now, sessionId, false);
+      await yieldToEventLoop();
+    }
+    await this.store.flush();
     return { upserted, duplicateCandidates };
   }
 
