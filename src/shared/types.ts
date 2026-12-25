@@ -1758,16 +1758,17 @@ export function resolvePattern(
     : 'unrated';
   const photographerCode = photographer?.code?.trim() || 'Unassigned';
   const photographerName = photographer?.name?.trim() || 'Unassigned';
+  // Replacer functions, because "$&" or "$$" in a file name is literal text.
   return pattern
-    .replace(/\{YYYY\}/g, y)
-    .replace(/\{MM\}/g, m)
-    .replace(/\{DD\}/g, d)
-    .replace(/\{filename\}/g, fileName)
-    .replace(/\{name\}/g, baseName)
-    .replace(/\{ext\}/g, ext.replace('.', ''))
-    .replace(/\{rating\}/g, ratingStr)
-    .replace(/\{photographerCode\}/g, photographerCode)
-    .replace(/\{photographerName\}/g, photographerName);
+    .replace(/\{YYYY\}/g, () => y)
+    .replace(/\{MM\}/g, () => m)
+    .replace(/\{DD\}/g, () => d)
+    .replace(/\{filename\}/g, () => fileName)
+    .replace(/\{name\}/g, () => baseName)
+    .replace(/\{ext\}/g, () => ext.replace('.', ''))
+    .replace(/\{rating\}/g, () => ratingStr)
+    .replace(/\{photographerCode\}/g, () => photographerCode)
+    .replace(/\{photographerName\}/g, () => photographerName);
 }
 
 // Custom Electron protocol scheme that streams preview JPEGs from the main
