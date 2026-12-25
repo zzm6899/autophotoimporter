@@ -1,6 +1,6 @@
 import { PREVIEW_PROTOCOL_SCHEME } from '../../shared/types';
 
-type PreviewVariant = 'preview' | 'detail' | 'thumb';
+type PreviewVariant = 'preview' | 'detail' | 'full' | 'thumb';
 
 // Marks an image element safe for canvas readback when its source is served
 // by the preview protocol (which responds with Access-Control-Allow-Origin).
@@ -16,13 +16,28 @@ const previewInflight = new Map<string, {
   id: number;
   priority: PreviewPriority;
   canceled: boolean;
+  started: boolean;
   promise: Promise<string | undefined>;
 }>();
-const decodedCache = new Set<string>();
+// Decoded images, oldest first. The element itself must be kept: Chromium
+// drops the fetched bytes and the bitmap once the last reference goes away,
+// and custom-protocol responses are not held in the HTTP cache.
+const decodedImages = new Map<string, { image: HTMLImageElement; bytes: number }>();
+const decodesInFlight = new Map<string, Promise<HTMLImageElement>>();
+let decodedBytes = 0;
 // Keep enough thumbnails so the review loop always has candidates with f.thumbnail set.
 // At 24 the cache evicted photos before analysis could reach them → "stuck at 24".
 const MAX_PREVIEWS = 500;
 const MAX_DECODED = 600;
+
+function decodedByteBudget(): number {
+  // deviceMemory is coarse (and capped by Chromium), which is enough to keep
+  // an 8GB laptop from holding dozens of 10-40MB bitmaps.
+  const memoryGB = typeof navigator === 'undefined'
+    ? undefined
+    : (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+  return (memoryGB && memoryGB <= 4 ? 160 : memoryGB && memoryGB <= 8 ? 320 : 512) * 1024 * 1024;
+}
 // Runtime-tuned from the Preview Workers setting.
 let maxActiveRequests = 6;
 const MAX_QUEUED_REQUESTS = 500;
@@ -35,6 +50,8 @@ const queuedRequests: Array<{
   run: () => void;
   cancel: () => void;
 }> = [];
+// Keys queued only because they neighbour the focused photo.
+const prefetchKeys = new Set<string>();
 
 const priorityRank: Record<PreviewPriority, number> = {
   low: 0,
@@ -125,12 +142,16 @@ function cancelQueuedLowPriorityRequests(): void {
 }
 
 function promoteQueuedRequest(key: string, priority: PreviewPriority): void {
-  for (const request of queuedRequests) {
-    if (request.key !== key) continue;
-    if (priorityRank[priority] > priorityRank[request.priority]) {
-      request.priority = priority;
-    }
-    return;
+  const index = queuedRequests.findIndex((request) => request.key === key);
+  if (index < 0) return;
+  const request = queuedRequests[index];
+  if (priorityRank[priority] <= priorityRank[request.priority]) return;
+  request.priority = priority;
+  if (priority === 'high') {
+    // Newest focus first, same as a fresh high-priority request. Left in
+    // place it would run after focus requests for photos already passed.
+    queuedRequests.splice(index, 1);
+    queuedRequests.unshift(request);
   }
 }
 
@@ -207,9 +228,15 @@ export function getCachedPreview(
   if (previewCache.has(key)) {
     return Promise.resolve(previewCache.get(key));
   }
+  if (priority === 'high') prefetchKeys.delete(key);
   const existing = previewInflight.get(key);
   if (existing) {
-    if (existing.canceled && priorityRank[priority] > priorityRank[existing.priority]) {
+    if (existing.started && priority === 'high' && existing.priority !== 'high') {
+      // Already sent to the main process as background work, where it may be
+      // waiting for a generation slot. Ask again as focused: main bypasses the
+      // lane and shares the result if generation has started.
+      previewInflight.delete(key);
+    } else if (existing.canceled && priorityRank[priority] > priorityRank[existing.priority]) {
       previewInflight.delete(key);
     } else {
       if (priorityRank[priority] > priorityRank[existing.priority]) {
@@ -224,10 +251,14 @@ export function getCachedPreview(
     id,
     priority,
     canceled: false,
+    started: false,
     promise: Promise.resolve(undefined as string | undefined),
   };
   const promise = schedule(
-    () => window.electronAPI.getPreview(filePath, variant, priority),
+    () => {
+      entry.started = true;
+      return window.electronAPI.getPreview(filePath, variant, entry.priority);
+    },
     priority,
     key,
     () => { entry.canceled = true; },
@@ -251,26 +282,101 @@ export function getCachedPreview(
   return promise;
 }
 
-export async function decodeImage(src: string): Promise<void> {
-  const cacheKey = src.length > 512 ? `${src.slice(0, 64)}:${src.length}` : src;
-  if (decodedCache.has(cacheKey)) return;
-  const img = new Image();
-  applyCanvasSafeCrossOrigin(img, src);
-  img.decoding = 'async';
-  img.src = src;
-  if (typeof img.decode === 'function') {
-    await img.decode();
-  } else {
-    await new Promise<void>((resolve, reject) => {
-      img.onload = () => resolve();
-      img.onerror = () => reject(new Error('Image decode failed'));
-    });
+function touchDecoded(src: string): HTMLImageElement | undefined {
+  const entry = decodedImages.get(src);
+  if (!entry) return undefined;
+  decodedImages.delete(src);
+  decodedImages.set(src, entry);
+  return entry.image;
+}
+
+function rememberDecoded(src: string, image: HTMLImageElement): void {
+  const bytes = (image.naturalWidth || 0) * (image.naturalHeight || 0) * 4;
+  const previous = decodedImages.get(src);
+  if (previous) {
+    decodedImages.delete(src);
+    decodedBytes -= previous.bytes;
   }
-  decodedCache.add(cacheKey);
-  while (decodedCache.size > MAX_DECODED) {
-    const oldest = decodedCache.values().next().value as string | undefined;
-    if (!oldest) break;
-    decodedCache.delete(oldest);
+  decodedImages.set(src, { image, bytes });
+  decodedBytes += bytes;
+  const budget = decodedByteBudget();
+  for (const [oldest, entry] of decodedImages) {
+    if (decodedImages.size <= 1 || (decodedImages.size <= MAX_DECODED && decodedBytes <= budget)) break;
+    decodedImages.delete(oldest);
+    decodedBytes -= entry.bytes;
+  }
+}
+
+/** Decode off the main thread. `retain: false` is for one-off, very large images. */
+export async function decodeImage(src: string, options: { retain?: boolean } = {}): Promise<HTMLImageElement> {
+  const ready = touchDecoded(src);
+  if (ready) return ready;
+  const pending = decodesInFlight.get(src);
+  if (pending) return pending;
+  const task = (async () => {
+    const img = new Image();
+    applyCanvasSafeCrossOrigin(img, src);
+    img.decoding = 'async';
+    img.src = src;
+    if (typeof img.decode === 'function') {
+      await img.decode();
+    } else {
+      await new Promise<void>((resolve, reject) => {
+        img.onload = () => resolve();
+        img.onerror = () => reject(new Error('Image decode failed'));
+      });
+    }
+    if (options.retain !== false) rememberDecoded(src, img);
+    return img;
+  })();
+  decodesInFlight.set(src, task);
+  try {
+    return await task;
+  } finally {
+    decodesInFlight.delete(src);
+  }
+}
+
+/** Source and pixel size of a preview that can be painted this frame. */
+export function peekDecodedPreview(
+  filePath: string,
+  variant: PreviewVariant = 'preview',
+): { src: string; width: number; height: number } | undefined {
+  const src = previewCache.get(previewKey(filePath, variant));
+  const image = src ? touchDecoded(src) : undefined;
+  return src && image ? { src, width: image.naturalWidth, height: image.naturalHeight } : undefined;
+}
+
+/**
+ * Make `filePaths` the whole prefetch window, nearest first. Neighbours of
+ * photos already passed that have not started are dropped, so holding an arrow
+ * key never builds a backlog in front of the photo being looked at.
+ */
+export function prefetchPreviews(filePaths: string[]): void {
+  const wanted = new Set(filePaths.map((filePath) => previewKey(filePath, 'preview')));
+  for (let i = queuedRequests.length - 1; i >= 0; i--) {
+    const { key, cancel } = queuedRequests[i];
+    if (!key || !prefetchKeys.has(key) || wanted.has(key)) continue;
+    queuedRequests.splice(i, 1);
+    prefetchKeys.delete(key);
+    cancel();
+  }
+  if (backgroundPaused) return;
+  for (const filePath of filePaths) {
+    const key = previewKey(filePath, 'preview');
+    const cached = previewCache.get(key);
+    if (cached) {
+      void decodeImage(cached).catch(() => undefined);
+      continue;
+    }
+    const inflight = previewInflight.get(key);
+    if (inflight && !inflight.canceled) continue;
+    prefetchKeys.add(key);
+    void getCachedPreview(filePath, 'preview', 'normal')
+      // Decode only if still a neighbour: a stale result stays on disk.
+      .then((src) => (src && prefetchKeys.has(key) ? decodeImage(src) : undefined))
+      .catch(() => undefined)
+      .finally(() => prefetchKeys.delete(key));
   }
 }
 
@@ -317,6 +423,7 @@ export function isBackgroundPreviewPaused(): boolean {
 export function getPreviewCacheStats(): {
   cached: number;
   decoded: number;
+  decodedBytes: number;
   inflight: number;
   active: number;
   queued: number;
@@ -325,7 +432,8 @@ export function getPreviewCacheStats(): {
 } {
   return {
     cached: previewCache.size,
-    decoded: decodedCache.size,
+    decoded: decodedImages.size,
+    decodedBytes,
     inflight: previewInflight.size,
     active: activeRequests,
     queued: queuedRequests.length,

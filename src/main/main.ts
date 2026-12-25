@@ -1,4 +1,4 @@
-import { app, BrowserWindow, Menu, globalShortcut, shell, session, protocol, nativeImage } from 'electron';
+import { app, BrowserWindow, Menu, globalShortcut, shell, session, protocol, nativeImage, screen } from 'electron';
 import path from 'node:path';
 import { existsSync, unlinkSync, writeFileSync } from 'node:fs';
 import started from 'electron-squirrel-startup';
@@ -9,6 +9,7 @@ import { PREVIEW_PROTOCOL_SCHEME } from '../shared/types';
 import { getImagePreprocessSupervisor } from './services/image-preprocess-supervisor';
 import { runPoseModelSmoke } from './services/pose-engine';
 import { diagnoseFaceEngine } from './services/face-engine';
+import { setPreviewDisplayPixels } from './services/exif-parser';
 
 if (started) {
   app.quit();
@@ -609,8 +610,18 @@ const createWindow = () => {
   }
 };
 
+function syncPreviewResolutionToDisplays(): void {
+  const longEdges = screen.getAllDisplays()
+    .map((display) => Math.max(display.size.width, display.size.height) * display.scaleFactor);
+  setPreviewDisplayPixels(Math.max(0, ...longEdges));
+}
+
 app.on('ready', () => {
   log.info('App ready');
+  syncPreviewResolutionToDisplays();
+  screen.on('display-added', syncPreviewResolutionToDisplays);
+  screen.on('display-removed', syncPreviewResolutionToDisplays);
+  screen.on('display-metrics-changed', syncPreviewResolutionToDisplays);
   configureSessionSecurity();
   registerIpcHandlers();
   createWindow();

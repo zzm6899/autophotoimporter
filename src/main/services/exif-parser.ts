@@ -1,6 +1,6 @@
 import exifr, { Exifr } from 'exifr';
 import { ExifTool, exiftoolPath } from 'exiftool-vendored';
-import { stat, access, readFile, mkdir, open as fsOpen, writeFile, unlink } from 'node:fs/promises';
+import { stat, access, readFile, mkdir, open as fsOpen, writeFile, unlink, rename } from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -32,10 +32,73 @@ const exifTool = new ExifTool({
 // spawns (sips/PowerShell/ImageMagick) which cost ~300ms–2s each on Windows.
 // Loader lives in sharp-loader so the import/export pipeline can share it.
 import { getSharpModule } from './sharp-loader';
+import { readEmbeddedJpeg } from './embedded-preview';
+import { tagUntaggedAdobeRgb } from './jpeg-colour';
 export { isSharpAvailable } from './sharp-loader';
 
+let sharpConfigured = false;
+
 function getSharp() {
-  return getSharpModule();
+  const sharp = getSharpModule();
+  if (sharp && !sharpConfigured) {
+    sharpConfigured = true;
+    // Every preview is a one-shot pipeline, so libvips' operation cache never
+    // hits. It only pins decoded pixels and open handles to source files,
+    // which on Windows blocks ejecting the card.
+    sharp.cache?.(false);
+  }
+  return sharp;
+}
+
+// Sharp jobs occupy libuv's shared threadpool. Windows reads the pool size
+// before our code can raise it (see io-threads.ts), so leave one of its four
+// threads free there or cached previews queue behind whole-image decodes.
+const MAX_SHARP_JOBS = process.platform === 'win32' ? 3 : 12;
+let sharpJobs = 0;
+const sharpJobQueue: Array<() => void> = [];
+
+async function withSharpJob<T>(urgent: boolean, task: () => Promise<T>): Promise<T> {
+  if (sharpJobs >= MAX_SHARP_JOBS) {
+    await new Promise<void>((resolve) => {
+      if (urgent) sharpJobQueue.unshift(resolve);
+      else sharpJobQueue.push(resolve);
+    });
+  } else {
+    sharpJobs++;
+  }
+  try {
+    return await task();
+  } finally {
+    // Hand the slot straight to the next waiter, or free it.
+    const next = sharpJobQueue.shift();
+    if (next) next();
+    else sharpJobs--;
+  }
+}
+
+let cacheWriteSequence = 0;
+
+/**
+ * Publish a cache file with a rename. The preview protocol, SCAN_PREVIEW and
+ * the AI lane treat "file exists" as "file is complete", so writing in place
+ * let them serve a half-encoded JPEG, permanently so after a crash.
+ */
+async function writeCacheFile(outPath: string, produce: (tmpPath: string) => Promise<void>): Promise<void> {
+  const tmpPath = `${outPath.replace(/\.jpg$/i, '')}.${process.pid}-${++cacheWriteSequence}.tmp.jpg`;
+  try {
+    await produce(tmpPath);
+    try {
+      await rename(tmpPath, outPath);
+    } catch (error) {
+      // Windows refuses to replace a file that is open for reading. If an
+      // identical entry is already published there is nothing left to do.
+      await stat(outPath).catch(() => { throw error; });
+      await unlink(tmpPath).catch(() => undefined);
+    }
+  } catch (error) {
+    await unlink(tmpPath).catch(() => undefined);
+    throw error;
+  }
 }
 
 type ExifrOptions = Exclude<Parameters<typeof exifr.parse>[1], unknown[] | boolean>;
@@ -100,27 +163,57 @@ async function sharpResizeFile(
   outPath: string,
   width: number,
   quality: number,
+  urgent = false,
 ): Promise<void> {
   const sharp = getSharp();
   if (!sharp) throw new Error('sharp unavailable');
-  await sharp(srcPath, { failOn: 'none' })
-    .resize({ width, withoutEnlargement: true })
-    .jpeg({ quality })
-    .toFile(outPath);
+  const input = width > THUMB_WIDTH ? await adobeRgbSource(srcPath) ?? srcPath : srcPath;
+  await withSharpJob(urgent, async () => {
+    await sharp(input, { failOn: 'none' })
+      .resize({ width, withoutEnlargement: true })
+      .jpeg({ quality })
+      .toFile(outPath);
+  });
+}
+
+/**
+ * Canon and others mark Adobe RGB JPEGs only through EXIF interoperability,
+ * without an ICC profile. Colour-managed code then assumes sRGB and the frame
+ * looks flat. Returns the bytes with a profile attached, or undefined when the
+ * file needs no correction.
+ */
+async function adobeRgbSource(srcPath: string): Promise<Buffer | undefined> {
+  if (!DIRECT_JPEG_EXTENSIONS.has(path.extname(srcPath).toLowerCase())) return undefined;
+  if (!await declaresAdobeRgb(srcPath)) return undefined;
+  try {
+    return tagUntaggedAdobeRgb(await readFile(srcPath));
+  } catch {
+    return undefined;
+  }
+}
+
+async function declaresAdobeRgb(filePath: string): Promise<boolean> {
+  try {
+    const tags = await parseExifFile(filePath, { interop: true, pick: ['InteropIndex'] });
+    return String(tags?.InteropIndex ?? '').startsWith('R03');
+  } catch {
+    return false;
+  }
 }
 
 async function sharpResizeBufferToBuffer(
   jpeg: Buffer,
   width: number,
   quality: number,
+  urgent = false,
 ): Promise<Buffer | undefined> {
   const sharp = getSharp();
   if (!sharp) return undefined;
   try {
-    return await sharp(jpeg, { failOn: 'none' })
+    return await withSharpJob(urgent, () => sharp(jpeg, { failOn: 'none' })
       .resize({ width, withoutEnlargement: true })
       .jpeg({ quality })
-      .toBuffer();
+      .toBuffer());
   } catch {
     return undefined;
   }
@@ -174,8 +267,14 @@ const RAW_EXTENSIONS = new Set([
   '.pxn', '.r3d', '.ari', '.braw', '.cine', '.raw',
 ]);
 
+const DIRECT_JPEG_EXTENSIONS = new Set(['.jpg', '.jpeg', '.jpe']);
+
 const THUMB_WIDTH = 320;
 const PREVIEW_WIDTH = 1920;
+const HIDPI_PREVIEW_WIDTH = 2560;
+// Camera "screen" JPEGs (~1620px) are already encoded and need no decode, so
+// they are the quickest first paint for a RAW. The detail pass follows.
+const RAW_DIRECT_PREVIEW_MIN_EDGE = 1600;
 const PREVIEW_QUALITY = 85;
 const DETAIL_PREVIEW_WIDTH = 3840;
 const DETAIL_PREVIEW_QUALITY = 92;
@@ -243,7 +342,7 @@ const rawPreviewCacheCounters = {
 };
 
 let thumbDir: string | null = null;
-const PREVIEW_CACHE_SCHEMA_VERSION = 'preview-v2';
+const PREVIEW_CACHE_SCHEMA_VERSION = 'preview-v3';
 
 async function getThumbDir(): Promise<string> {
   if (!thumbDir) {
@@ -260,6 +359,20 @@ export async function getPreviewCacheDirectory(): Promise<string> {
 export function setRawPreviewQuality(quality: number): void {
   const requested = typeof quality === 'number' && Number.isFinite(quality) ? quality : PREVIEW_QUALITY;
   rawPreviewQuality = Math.max(30, Math.min(100, requested));
+}
+
+let previewWidth = PREVIEW_WIDTH;
+
+/**
+ * Match the first-paint preview to the display. A 1920px preview is softer
+ * than the screen on Retina and 4K monitors until the detail pass lands.
+ */
+export function setPreviewDisplayPixels(longEdgePixels: number): void {
+  previewWidth = longEdgePixels > 2200 ? HIDPI_PREVIEW_WIDTH : PREVIEW_WIDTH;
+}
+
+export function getPreviewWidthSetting(): number {
+  return previewWidth;
 }
 
 export function setRawPreviewCache(enabled: boolean): void {
@@ -666,10 +779,10 @@ async function powershellResize(
 ): Promise<void> {
   const script = `
     Add-Type -AssemblyName System.Drawing
-    $src = [System.Drawing.Image]::FromFile(${psQuote(srcPath)})
+    $src = [System.Drawing.Image]::FromFile(${psQuote(srcPath)}, $true)
     try {
       $ratio = $src.Height / $src.Width
-      $w = [int]${width}
+      $w = [Math]::Min([int]${width}, $src.Width)
       $h = [int]($w * $ratio)
       if ($h -lt 1) { $h = 1 }
       $bmp = New-Object System.Drawing.Bitmap $w, $h
@@ -717,13 +830,25 @@ async function platformResize(
   width: number,
   quality: number,
   timeoutMs: number,
+  urgent = false,
+): Promise<void> {
+  await writeCacheFile(outPath, (tmpPath) => platformResizeInto(srcPath, tmpPath, width, quality, timeoutMs, urgent));
+}
+
+async function platformResizeInto(
+  srcPath: string,
+  outPath: string,
+  width: number,
+  quality: number,
+  timeoutMs: number,
+  urgent: boolean,
 ): Promise<void> {
   // Fast path: in-process libvips resize (no process spawn, off the event
   // loop). Falls through to the platform tools for formats sharp can't decode
   // (e.g. HEIC without libheif, camera RAW).
   if (getSharp()) {
     try {
-      await sharpResizeFile(srcPath, outPath, width, quality);
+      await sharpResizeFile(srcPath, outPath, width, quality, urgent);
       return;
     } catch {
       // unsupported format — fall back to platform tools below
@@ -741,10 +866,11 @@ async function resizeEmbeddedJpegToBuffer(
   outPath: string | undefined,
   width: number,
   quality: number,
+  urgent = false,
 ): Promise<Buffer | undefined> {
   // Prefer sharp: runs on worker threads instead of blocking the main process
   // event loop the way the synchronous nativeImage resize below does.
-  let buf = await sharpResizeBufferToBuffer(jpeg, width, quality);
+  let buf = await sharpResizeBufferToBuffer(jpeg, width, quality, urgent);
   if (!buf) {
     try {
       const img = nativeImage.createFromBuffer(jpeg);
@@ -754,14 +880,13 @@ async function resizeEmbeddedJpegToBuffer(
       return undefined;
     }
   }
-  if (outPath) {
-    try {
-      await writeFile(outPath, buf);
-    } catch {
-      // best-effort cache write
-    }
-  }
+  if (outPath) await persistCacheBuffer(outPath, buf);
   return buf;
+}
+
+/** Best effort: a failed cache write only means the preview is regenerated. */
+async function persistCacheBuffer(outPath: string, buf: Buffer): Promise<void> {
+  await writeCacheFile(outPath, (tmpPath) => writeFile(tmpPath, buf)).catch(() => undefined);
 }
 
 // Most RAW files (NEF, CR2, ARW, DNG, RAF, ORF, RW2...) embed one or more JPEG
@@ -867,22 +992,44 @@ async function embeddedFallbackBuffer(
   width: number,
   quality: number,
   persistPath?: string,
+  minLongEdge = width,
+  urgent = false,
 ): Promise<Buffer | undefined> {
   if (!EXIFR_SUPPORTED.has(extension)) return undefined;
+
+  if (RAW_EXTENSIONS.has(extension)) {
+    try {
+      const embedded = await readEmbeddedJpeg(filePath, minLongEdge);
+      const longEdge = embedded ? Math.max(embedded.width, embedded.height) : 0;
+      // Below this the container only listed a thumbnail; let the byte scan
+      // look for a preview it does not describe (maker-note previews).
+      if (embedded && longEdge >= 1024) {
+        const tagged = await declaresAdobeRgb(filePath) ? tagUntaggedAdobeRgb(embedded.data) : embedded.data;
+        const resized = longEdge > width * 1.25
+          ? await resizeEmbeddedJpegToBuffer(tagged, undefined, width, quality, urgent)
+          : undefined;
+        const buf = resized ?? tagged;
+        if (persistPath) await persistCacheBuffer(persistPath, buf);
+        return buf;
+      }
+    } catch {
+      // Unknown or damaged container layout: fall back to scanning.
+    }
+  }
 
   try {
     const big = await extractLargestEmbeddedJpeg(filePath);
     if (big && big.length > 32 * 1024) {
-      if (big.length > MAX_DIRECT_PREVIEW_BYTES) {
-        const resized = await resizeEmbeddedJpegToBuffer(big, persistPath, width, quality);
+      // A full-size camera JPEG can be small in bytes yet still cost the
+      // renderer a 24-45MP decode, so check pixels as well as bytes.
+      if (big.length > MAX_DIRECT_PREVIEW_BYTES || (jpegDimensions(big)?.width ?? 0) > width * 1.25) {
+        const resized = await resizeEmbeddedJpegToBuffer(big, persistPath, width, quality, urgent);
         if (resized) return resized;
       }
       // Copy out of the (up to 12MB) scan buffer so it can be GC'd, and
       // persist so the preview protocol can serve future requests from disk.
       const buf = Buffer.from(big);
-      if (persistPath) {
-        try { await writeFile(persistPath, buf); } catch { /* best-effort */ }
-      }
+      if (persistPath) await persistCacheBuffer(persistPath, buf);
       return buf;
     }
   } catch {
@@ -893,9 +1040,7 @@ async function embeddedFallbackBuffer(
     const thumbData = await extractExifThumbnail(filePath);
     if (!thumbData || thumbData.byteLength === 0) return undefined;
     const buffer = Buffer.from(thumbData);
-    if (persistPath) {
-      try { await writeFile(persistPath, buffer); } catch { /* best-effort */ }
-    }
+    if (persistPath) await persistCacheBuffer(persistPath, buffer);
     return buffer;
   } catch {
     return undefined;
@@ -998,10 +1143,13 @@ export function getRawPreviewQualitySetting(): number {
   return rawPreviewQuality;
 }
 
-function previewVariantParams(variant: 'preview' | 'detail'): { width: number; quality: number; suffix: string } {
+function previewVariantParams(variant: 'preview' | 'detail', isRaw: boolean): { width: number; quality: number; suffix: string } {
+  // The user/device-tier quality setting is a RAW preview setting. Applying it
+  // to camera JPEGs added visible blocking (q55-70) to the main culling image.
+  const quality = isRaw ? rawPreviewQuality : Math.max(PREVIEW_QUALITY, rawPreviewQuality);
   return {
-    width: variant === 'detail' ? DETAIL_PREVIEW_WIDTH : PREVIEW_WIDTH,
-    quality: variant === 'detail' ? DETAIL_PREVIEW_QUALITY : rawPreviewQuality,
+    width: variant === 'detail' ? DETAIL_PREVIEW_WIDTH : previewWidth,
+    quality: variant === 'detail' ? DETAIL_PREVIEW_QUALITY : quality,
     suffix: variant === 'detail' ? 'detail' : 'preview',
   };
 }
@@ -1016,7 +1164,7 @@ export async function peekPreviewFile(
   const ext = path.extname(filePath).toLowerCase();
   if (!rawPreviewCacheEnabled && RAW_EXTENSIONS.has(ext)) return undefined;
   try {
-    const { width, quality, suffix } = previewVariantParams(variant);
+    const { width, quality, suffix } = previewVariantParams(variant, RAW_EXTENSIONS.has(ext));
     const dir = await getThumbDir();
     const key = await previewCacheKeyFor(filePath, variant, width, quality);
     const outPath = path.join(dir, `${key}_${suffix}.jpg`);
@@ -1030,12 +1178,14 @@ export async function peekPreviewFile(
 export async function generatePreviewPayload(
   filePath: string,
   variant: 'preview' | 'detail' = 'preview',
+  urgent = false,
 ): Promise<PreviewPayload | undefined> {
   const ext = path.extname(filePath).toLowerCase();
   const isRawPreview = RAW_EXTENSIONS.has(ext);
   const cacheEnabled = rawPreviewCacheEnabled || !isRawPreview;
-  const { width, quality, suffix } = previewVariantParams(variant);
-  const inflightKey = `${filePath}|${variant}|q${quality}|${cacheEnabled ? 'cache' : 'nocache'}`;
+  const { width, quality, suffix } = previewVariantParams(variant, RAW_EXTENSIONS.has(ext));
+  const minLongEdge = variant === 'detail' ? width * 0.8 : RAW_DIRECT_PREVIEW_MIN_EDGE;
+  const inflightKey = `${filePath}|${variant}|w${width}|q${quality}|${cacheEnabled ? 'cache' : 'nocache'}`;
   const existing = inflightPreviews.get(inflightKey);
   if (existing) return existing;
 
@@ -1063,7 +1213,7 @@ export async function generatePreviewPayload(
       }
 
       if (isRawPreview) {
-        const fallback = await embeddedFallbackBuffer(filePath, ext, width, quality, cacheEnabled ? outPath : undefined);
+        const fallback = await embeddedFallbackBuffer(filePath, ext, width, quality, cacheEnabled ? outPath : undefined, minLongEdge, urgent);
         if (fallback) {
           rawPreviewCacheCounters.embeddedFallbacks++;
           return { kind: 'buffer', buffer: fallback, persisted: cacheEnabled };
@@ -1071,13 +1221,13 @@ export async function generatePreviewPayload(
       }
 
       try {
-        await platformResize(filePath, outPath, width, quality, 30000);
+        await platformResize(filePath, outPath, width, quality, 30000, urgent);
         if (isRawPreview) rawPreviewCacheCounters.platformResizes++;
         if (cacheEnabled) return { kind: 'file', diskPath: outPath };
         const transient = await readFile(outPath);
         return { kind: 'buffer', buffer: transient, persisted: false };
       } catch {
-        const fallback = await embeddedFallbackBuffer(filePath, ext, width, quality, cacheEnabled ? outPath : undefined);
+        const fallback = await embeddedFallbackBuffer(filePath, ext, width, quality, cacheEnabled ? outPath : undefined, minLongEdge, urgent);
         if (fallback && isRawPreview) rawPreviewCacheCounters.embeddedFallbacks++;
         if (!fallback && isRawPreview) rawPreviewCacheCounters.failures++;
         return fallback ? { kind: 'buffer', buffer: fallback, persisted: cacheEnabled } : undefined;
@@ -1099,6 +1249,31 @@ export async function generatePreviewPayload(
     return await promise;
   } finally {
     inflightPreviews.delete(inflightKey);
+  }
+}
+
+/**
+ * Unscaled pixels for judging focus at 1:1. Camera JPEGs are handed over as
+ * they are; RAWs use their full-size embedded JPEG. Never cached on disk: the
+ * source already holds these bytes. Undefined when no such image exists, and
+ * the caller stays on the 3840px detail preview.
+ */
+export async function getFullResolutionPayload(filePath: string): Promise<PreviewPayload | undefined> {
+  const ext = path.extname(filePath).toLowerCase();
+  if (DIRECT_JPEG_EXTENSIONS.has(ext)) {
+    const tagged = await adobeRgbSource(filePath);
+    return tagged
+      ? { kind: 'buffer', buffer: tagged, persisted: false }
+      : { kind: 'file', diskPath: filePath };
+  }
+  if (!RAW_EXTENSIONS.has(ext)) return undefined;
+  try {
+    const embedded = await readEmbeddedJpeg(filePath, Number.POSITIVE_INFINITY);
+    if (!embedded || Math.max(embedded.width, embedded.height) <= DETAIL_PREVIEW_WIDTH) return undefined;
+    const buffer = await declaresAdobeRgb(filePath) ? tagUntaggedAdobeRgb(embedded.data) : embedded.data;
+    return { kind: 'buffer', buffer, persisted: false };
+  } catch {
+    return undefined;
   }
 }
 
