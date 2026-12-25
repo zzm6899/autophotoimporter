@@ -397,7 +397,8 @@ async function sealCopiedFile(filePath: string, sourceMtimeMs?: number): Promise
     }
     await handle.sync().catch((error: NodeJS.ErrnoException) => {
       // Not every network filesystem implements fsync; real I/O errors still fail.
-      if (!['EINVAL', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EPERM'].includes(error.code ?? '')) throw error;
+      // libuv reports Windows' ERROR_INVALID_FUNCTION (no flush support) as EISDIR.
+      if (!['EINVAL', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EPERM', 'EISDIR'].includes(error.code ?? '')) throw error;
     });
   } finally {
     await handle.close();
@@ -724,6 +725,8 @@ type ResolvedImportPaths = ReturnType<typeof fullDestPaths> & {
   conflict: boolean;
   policy: ImportConflictPolicy;
   skipped?: boolean;
+  /** Skipped because this exact photo is already at `destFullPath`. */
+  duplicate?: boolean;
   reason?: string;
 };
 
@@ -786,6 +789,15 @@ function renameCandidateRelPath(destRelPath: string, index: number): string {
   return path.join(parsed.dir, `${parsed.name}${suffix}${parsed.ext}`);
 }
 
+/** Uncompressed RAWs share one size, so size and time alone cannot prove a match. */
+async function haveSameBytes(a: string, b: string): Promise<boolean> {
+  try {
+    return await sha256File(a) === await sha256File(b);
+  } catch {
+    return false;
+  }
+}
+
 async function findAvailableDestPaths(
   startRelPath: string,
   config: ImportConfig,
@@ -802,7 +814,8 @@ async function findAvailableDestPaths(
     // Re-importing a card: this photo may already be here under the "(1)" name
     // an earlier run gave it. Keep looking only if it is a different photo.
     if (config.skipDuplicates && file?.sourceModifiedAtMs !== undefined && candidate.destRelPath
-      && await isDuplicate(config.destRoot, candidate.destRelPath, file.size, file.sourceModifiedAtMs)) {
+      && await isDuplicate(config.destRoot, candidate.destRelPath, file.size, file.sourceModifiedAtMs)
+      && candidate.destFullPath && await haveSameBytes(file.path, candidate.destFullPath)) {
       return { ...candidate, duplicate: true };
     }
   }
@@ -813,7 +826,7 @@ async function findAvailableDestPaths(
 }
 
 function duplicateResolution(paths: ReturnType<typeof fullDestPaths>, policy: ImportConflictPolicy): ResolvedImportPaths {
-  return { ...paths, conflict: true, policy, skipped: true, reason: 'Duplicate at destination' };
+  return { ...paths, conflict: true, policy, skipped: true, duplicate: true, reason: 'Duplicate at destination' };
 }
 
 async function resolveImportDestPaths(
@@ -1678,6 +1691,30 @@ export async function importFiles(
     }
   }
 
+  /**
+   * A retry after a failed mirror finds a good primary; without this the photo
+   * is "skipped" and never reaches the backup drive. False when the copy failed.
+   */
+  async function restoreMissingBackup(
+    file: MediaFile,
+    paths: { destFullPath?: string | null; backupFullPath?: string },
+    ledgerBase: ImportLedgerItem,
+  ): Promise<boolean> {
+    if (!paths.backupFullPath || !paths.destFullPath || config.dryRun) return true;
+    try {
+      if (!await destinationExists(paths.backupFullPath)) {
+        await ensureDir(path.dirname(paths.backupFullPath));
+        await copyToBackup(paths.destFullPath, paths.backupFullPath, file.sourceModifiedAtMs);
+      }
+      return true;
+    } catch (backupErr) {
+      const message = backupErr instanceof Error ? backupErr.message : 'Backup copy failed';
+      errors.push({ file: `${file.name} (backup)`, error: message });
+      recordLedgerItem(file, { ...ledgerBase, status: 'failed', error: message });
+      return false;
+    }
+  }
+
   async function importOne(file: MediaFile): Promise<void> {
     const plannedPaths = fullDestPaths(file, config);
     const scheduleMatch = matchSchedule(file, scheduleEntries);
@@ -1731,21 +1768,7 @@ export async function importFiles(
         ? await isDuplicate(config.destRoot, plannedPaths.destRelPath, file.size, file.sourceModifiedAtMs)
         : false;
       if (dup) {
-        // A retry after a failed mirror finds a good primary; without this the
-        // photo is "skipped" and never reaches the backup drive.
-        if (plannedPaths.backupFullPath && plannedPaths.destFullPath && !config.dryRun) {
-          try {
-            if (!await destinationExists(plannedPaths.backupFullPath)) {
-              await ensureDir(path.dirname(plannedPaths.backupFullPath));
-              await copyToBackup(plannedPaths.destFullPath, plannedPaths.backupFullPath, file.sourceModifiedAtMs);
-            }
-          } catch (backupErr) {
-            const message = backupErr instanceof Error ? backupErr.message : 'Backup copy failed';
-            errors.push({ file: `${file.name} (backup)`, error: message });
-            recordLedgerItem(file, { ...ledgerBase, status: 'failed', error: message });
-            return;
-          }
-        }
+        if (!await restoreMissingBackup(file, plannedPaths, ledgerBase)) return;
         skipped++;
         recordLedgerItem(file, { ...ledgerBase, status: 'skipped', error: 'Duplicate at destination' });
         return;
@@ -1765,6 +1788,7 @@ export async function importFiles(
       return;
     }
     if (resolvedPaths.skipped) {
+      if (resolvedPaths.duplicate && !await restoreMissingBackup(file, resolvedPaths, resolvedLedgerBase)) return;
       skipped++;
       recordLedgerItem(file, { ...resolvedLedgerBase, status: 'skipped', error: resolvedPaths.reason || 'Destination already exists' });
       return;

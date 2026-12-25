@@ -9,6 +9,7 @@ import type { ImportConfig, ImportResult, MediaFile } from '../../../shared/type
 const faults = vi.hoisted(() => ({
   copy: undefined as undefined | ((source: string, target: string) => Promise<void> | void),
   synced: 0,
+  sync: undefined as undefined | (() => void),
 }));
 
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -22,7 +23,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     open: async (...args: Parameters<typeof actual.open>) => {
       const handle = await actual.open(...args);
       const sync = handle.sync.bind(handle);
-      handle.sync = async () => { faults.synced++; await sync(); };
+      handle.sync = async () => { faults.synced++; faults.sync?.(); await sync(); };
       return handle;
     },
   };
@@ -68,6 +69,7 @@ beforeEach(async () => {
   root = await mkdtemp(path.join(os.tmpdir(), 'keptra-import-'));
   faults.copy = undefined;
   faults.synced = 0;
+  faults.sync = undefined;
 });
 
 afterEach(async () => {
@@ -99,6 +101,29 @@ describe('importFiles on a real filesystem', () => {
     const result = await run([file]);
     expect(result.errors).toEqual([]);
     expect(await listing('out')).toEqual(['IMG_1.JPG']);
+  });
+
+  it.each([['EISDIR', 1], ['EIO', 0]])('treats a volume that cannot flush (%s) as imported=%i', async (code, imported) => {
+    faults.sync = () => { throw Object.assign(new Error(code), { code }); };
+    expect((await run([await source('IMG_1.JPG', 'pixels')])).imported).toBe(imported);
+  });
+
+  it('never skips a different photo that only shares size and time with a renamed copy', async () => {
+    const out = path.join(root, 'out');
+    await run([await source('a/IMG_1.JPG', 'pixel1')]);
+    await run([await source('b/IMG_1.JPG', 'pixel2', 'IMG_1.JPG', SHOT_AT + 60_000)]);
+    const third = await source('c/IMG_1.JPG', 'pixel3', 'IMG_1.JPG', SHOT_AT + 61_000);
+    expect(await run([third])).toMatchObject({ imported: 1, skipped: 0 });
+    expect(await readFile(path.join(out, 'IMG_1 (2).JPG'), 'utf8')).toBe('pixel3');
+  });
+
+  it('restores a missing backup for a photo already imported under a renamed copy', async () => {
+    const backupDestRoot = path.join(root, 'backup');
+    await run([await source('a/IMG_1.JPG', 'pixel1')]);
+    const second = await source('b/IMG_1.JPG', 'pixel2', 'IMG_1.JPG', SHOT_AT + 60_000);
+    await run([second]);
+    expect(await run([second], { backupDestRoot })).toMatchObject({ imported: 0, skipped: 1 });
+    expect(await readFile(path.join(backupDestRoot, 'IMG_1 (1).JPG'), 'utf8')).toBe('pixel2');
   });
 
   it('leaves no partial backup when the backup drive fills, and a retry completes it', async () => {
