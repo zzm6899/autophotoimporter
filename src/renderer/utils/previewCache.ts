@@ -7,7 +7,13 @@ type PreviewVariant = 'preview' | 'detail' | 'full' | 'thumb';
 // Without this, drawing a protocol-served image taints the canvas and
 // getImageData/toBlob throw.
 export function applyCanvasSafeCrossOrigin(img: HTMLImageElement, src: string): void {
-  if (src.startsWith(`${PREVIEW_PROTOCOL_SCHEME}:`)) img.crossOrigin = 'anonymous';
+  const mode = canvasSafeCrossOrigin(src);
+  if (mode) img.crossOrigin = mode;
+}
+
+/** The same rule for `<img crossOrigin>`. */
+export function canvasSafeCrossOrigin(src: string): 'anonymous' | undefined {
+  return src.startsWith(`${PREVIEW_PROTOCOL_SCHEME}:`) ? 'anonymous' : undefined;
 }
 type PreviewPriority = 'high' | 'normal' | 'low';
 
@@ -358,10 +364,13 @@ export function prefetchPreviews(filePaths: string[]): void {
     const { key, cancel } = queuedRequests[i];
     if (!key || !prefetchKeys.has(key) || wanted.has(key)) continue;
     queuedRequests.splice(i, 1);
-    prefetchKeys.delete(key);
     cancel();
   }
-  if (backgroundPaused) return;
+  for (const key of prefetchKeys) {
+    if (!wanted.has(key)) prefetchKeys.delete(key);
+  }
+  // Deliberately not gated on backgroundPaused: pausing AI to cull by hand is
+  // exactly when the next photo must already be loaded.
   for (const filePath of filePaths) {
     const key = previewKey(filePath, 'preview');
     const cached = previewCache.get(key);

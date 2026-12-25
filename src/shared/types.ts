@@ -214,9 +214,10 @@ export interface MediaFile {
    * Normalized face boxes from local analysis. `eyeScore` is the number of
    * expected eye regions (0-2) with enough local detail to judge focus; it is
    * deliberately not presented as a definitive blink/open-eye classifier.
-   * `eyeSharpness` is a normalized 0..1 eye-detail signal.
+   * `eyeSharpness` is a normalized 0..1 eye-detail signal. Only `eyeState`
+   * describes open or closed eyes; missing/unknown is neutral.
    */
-  faceBoxes?: Array<{ x: number; y: number; width: number; height: number; eyeScore?: number; eyeSharpness?: number; smileScore?: number; expressionScore?: number; score?: number }>;
+  faceBoxes?: Array<{ x: number; y: number; width: number; height: number; eyeScore?: number; eyeSharpness?: number; smileScore?: number; expressionScore?: number; score?: number; eyeState?: 'open' | 'closed' | 'unknown'; eyeOpenConfidence?: number }>;
   /** Five YuNet points (eyes, nose, mouth corners), aligned 1:1 with faceBoxes. */
   faceLandmarks?: Array<ReadonlyArray<{ x: number; y: number }> | null>;
   /** Whether faces came from the native ONNX detector or a conservative fallback. */

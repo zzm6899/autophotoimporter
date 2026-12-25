@@ -7,13 +7,17 @@ import { promisify } from 'node:util';
 import { app, nativeImage } from 'electron';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import os from 'node:os';
 import type { MediaFile } from '../../shared/types';
 import { detectPhotographerFromFilename, resolvePattern, VIDEO_EXTENSIONS } from '../../shared/types';
 import { computeEV100 } from '../../shared/exposure';
 
 const execFileAsync = promisify(execFile);
 
+// Every scanned photo goes through ExifTool, so it sets the pace of a scan. The
+// library default is a quarter of the cores (one process on a 4-core laptop).
 const exifTool = new ExifTool({
+  maxProcs: Math.max(1, Math.min(6, Math.floor(os.cpus().length / 2))),
   // Electron's packaged app runs from an ASAR archive, so point the helper at
   // the copy shipped as an extra resource. Development falls back to the
   // package's normal vendored binary.
@@ -33,6 +37,8 @@ const exifTool = new ExifTool({
 // Loader lives in sharp-loader so the import/export pipeline can share it.
 import { getSharpModule } from './sharp-loader';
 import { readEmbeddedJpeg } from './embedded-preview';
+import { IO_THREADS } from './io-threads';
+import { psQuote } from './powershell-quote';
 import { tagUntaggedAdobeRgb } from './jpeg-colour';
 export { isSharpAvailable } from './sharp-loader';
 
@@ -50,10 +56,9 @@ function getSharp() {
   return sharp;
 }
 
-// Sharp jobs occupy libuv's shared threadpool. Windows reads the pool size
-// before our code can raise it (see io-threads.ts), so leave one of its four
-// threads free there or cached previews queue behind whole-image decodes.
-const MAX_SHARP_JOBS = process.platform === 'win32' ? 3 : 12;
+// Sharp jobs occupy libuv's shared threadpool (only four threads on Windows).
+// Leave one free or cached previews queue behind whole-image decodes.
+const MAX_SHARP_JOBS = Math.max(1, IO_THREADS - 1);
 let sharpJobs = 0;
 const sharpJobQueue: Array<() => void> = [];
 
@@ -171,7 +176,7 @@ async function sharpResizeFile(
   await withSharpJob(urgent, async () => {
     await sharp(input, { failOn: 'none' })
       .resize({ width, withoutEnlargement: true })
-      .jpeg({ quality })
+      .jpeg(jpegOutput(quality))
       .toFile(outPath);
   });
 }
@@ -212,7 +217,7 @@ async function sharpResizeBufferToBuffer(
   try {
     return await withSharpJob(urgent, () => sharp(jpeg, { failOn: 'none' })
       .resize({ width, withoutEnlargement: true })
-      .jpeg({ quality })
+      .jpeg(jpegOutput(quality))
       .toBuffer());
   } catch {
     return undefined;
@@ -266,6 +271,12 @@ const RAW_EXTENSIONS = new Set([
   '.dcr', '.kdc', '.k25', '.mos', '.mef', '.mdc', '.qtk', '.cap', '.eip',
   '.pxn', '.r3d', '.ari', '.braw', '.cine', '.raw',
 ]);
+
+// 4:2:0 halves colour resolution, which smears red/blue edges in a preview that
+// is already downscaled. Full chroma costs about 10% more encode time.
+function jpegOutput(quality: number): { quality: number; chromaSubsampling: '4:2:0' | '4:4:4' } {
+  return { quality, chromaSubsampling: quality >= 80 ? '4:4:4' : '4:2:0' };
+}
 
 const DIRECT_JPEG_EXTENSIONS = new Set(['.jpg', '.jpeg', '.jpe']);
 
@@ -449,6 +460,9 @@ function metadataBoolean(value: unknown): boolean {
   return /^(true|yes|on|locked?|protected|protect(ed|ion)?|read[- ]?only|1)$/i.test(value.trim());
 }
 
+// Covers every name and pattern applyFlagMetadata() looks for.
+const EXIFTOOL_FLAG_ARGS = ['-*Rating*', '-*Star*', '-*Protect*', '-*Lock*'];
+
 async function readExifToolMetadata(filePath: string): Promise<Record<string, unknown> | undefined> {
   const fileStat = await stat(filePath).catch(() => undefined);
   const cacheKey = fileStat ? `${filePath}|${fileStat.size}|${fileStat.mtimeMs}` : filePath;
@@ -458,6 +472,11 @@ async function readExifToolMetadata(filePath: string): Promise<Record<string, un
     try {
       // Do not use ExifTool's -fast mode here: some proprietary maker-note
       // protection fields are only reached during a complete metadata walk.
+      // JPEGs are most of a card, so ask only for the flag tags we use. RAWs keep
+      // the full read until the short list is checked against real bodies.
+      if (DIRECT_JPEG_EXTENSIONS.has(path.extname(filePath).toLowerCase())) {
+        return await exifTool.readRaw<Record<string, unknown>>(filePath, { readArgs: EXIFTOOL_FLAG_ARGS });
+      }
       const tags = await exifTool.read<Record<string, unknown>>(filePath, { readArgs: [] });
       return tags;
     } catch {
@@ -471,6 +490,10 @@ async function readExifToolMetadata(filePath: string): Promise<Record<string, un
   }
   return task;
 }
+
+// `lock` is anchored: AELock, FocusLock and similar describe shooting settings,
+// and matching them marked ordinary frames as protected in camera.
+const FLAG_NAME_RE = /(?:protect(?:ed|ion|status)?|(?:^|image|file)lock(?:ed|status)?)$/i;
 
 function applyFlagMetadata(
   exif: Record<string, unknown>,
@@ -498,7 +521,7 @@ function applyFlagMetadata(
     ].some((name) => metadataBoolean(metadataValue(exif, [name])));
   }
   if (!isProtected) {
-    isProtected = metadataEntriesMatching(exif, /(?:protect(?:ed|ion|status)?|(?:image|file)?lock(?:ed|status)?)$/i)
+    isProtected = metadataEntriesMatching(exif, FLAG_NAME_RE)
       .some(([, value]) => metadataBoolean(value));
   }
   return { rating, isProtected };
@@ -764,10 +787,6 @@ async function sipsResize(
     ],
     { timeout: timeoutMs },
   );
-}
-
-function psQuote(p: string): string {
-  return `'${p.replace(/'/g, "''")}'`;
 }
 
 async function powershellResize(

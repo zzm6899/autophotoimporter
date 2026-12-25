@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, useMemo } from 'react';
 import type { MediaFile } from '../../shared/types';
 import { buildExposure } from '../utils/formatters';
-import { decodeImage, getCachedPreview } from '../utils/previewCache';
+import { canvasSafeCrossOrigin, decodeImage, getCachedPreview } from '../utils/previewCache';
 import { buildPreviewExposureFilter, buildPreviewWhiteBalanceFilter } from '../../shared/exposure';
 import { bestShotScore } from '../../shared/review';
 import { buildAiBadges, buildAiReasons } from '../utils/aiReasons';
@@ -37,6 +37,7 @@ export function CompareView({
   const [drawerPath, setDrawerPath] = useState<string | null>(null);
   const gridRef = useRef<HTMLDivElement>(null);
   const loadedRef = useRef(new Set<string>());
+  const [details, setDetails] = useState<Record<string, string | undefined>>({});
   const bestPath = useMemo(() => {
     const ranked = visible
       .filter((file) => file.type === 'photo' && file.pick !== 'rejected')
@@ -69,10 +70,27 @@ export function CompareView({
       loadedRef.current.add(file.path);
       void getCachedPreview(file.path, 'preview', 'high').then(async (preview) => {
         if (preview) await decodeImage(preview).catch(() => undefined);
+        else loadedRef.current.delete(file.path); // allow a retry when shown again
         setPreviews((p) => ({ ...p, [file.path]: preview }));
-      }).catch(() => undefined);
+      }).catch(() => { loadedRef.current.delete(file.path); });
     }
   }, [visible]); // previews removed from deps — loadedRef prevents duplicate fetches
+
+  // Comparing focus needs more pixels than a fitted preview holds.
+  const zoomedIn = zoom >= 1.25;
+  useEffect(() => {
+    if (!zoomedIn) return;
+    let cancelled = false;
+    for (const file of visible) {
+      if (file.type !== 'photo') continue;
+      void getCachedPreview(file.path, 'detail', 'high').then(async (detail) => {
+        if (cancelled || !detail) return;
+        await decodeImage(detail);
+        if (!cancelled) setDetails((current) => ({ ...current, [file.path]: detail }));
+      }).catch(() => undefined);
+    }
+    return () => { cancelled = true; };
+  }, [visible, zoomedIn]);
 
   useEffect(() => {
     setDrawerPath((path) => (path && visible.some((file) => file.path === path) ? path : null));
@@ -95,7 +113,7 @@ export function CompareView({
         </div>
       )}
       {visible.map((file, index) => {
-        const src = previews[file.path] || file.thumbnail;
+        const src = (zoomedIn && details[file.path]) || previews[file.path] || file.thumbnail;
         const exposure = buildExposure(file);
         const aiBadges = buildAiBadges(file);
         const aiReasons = buildAiReasons(file);
@@ -116,6 +134,7 @@ export function CompareView({
           >
             {src ? (
               <img
+                crossOrigin={canvasSafeCrossOrigin(src)}
                 src={src}
                 alt={file.name}
                 className="max-w-full max-h-full object-contain transition-transform duration-100"
