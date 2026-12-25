@@ -106,7 +106,7 @@ export function TutorialOverlay() {
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-[80] bg-black/45 backdrop-blur-[1px]">
+    <div role="dialog" aria-modal="true" className="fixed inset-0 z-[80] bg-black/45 backdrop-blur-[1px]">
       <button
         type="button"
         className={`absolute rounded-lg border-2 border-accent bg-accent/10 shadow-[0_0_0_9999px_rgba(0,0,0,0.36)] transition-all ${step.targetClass}`}

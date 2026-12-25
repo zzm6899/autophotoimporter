@@ -17,7 +17,7 @@ import { BestOfSelectionPanel, rankBestOfSelection } from './BestOfSelectionPane
 import { REVIEW_COMMAND_EVENT } from './CommandPalette';
 import { ActionButton, ToolbarGroup } from './ui';
 import { applyCanvasSafeCrossOrigin, getCachedPreview, getPreviewCacheStats, setBackgroundPreviewPaused, warmPreviews } from '../utils/previewCache';
-import { controlOwnsKey, isAltChord, isForeignChord, isModalOpen, isRemappedAwayKey, isRepeatableCullKey, matchesKeybind, MOD_LABEL } from '../utils/cullingKeys';
+import { controlOwnsKey, isAltChord, isForeignChord, isMacPlatform, isModalOpen, isRemappedAwayKey, isRepeatableCullKey, matchesKeybind, MOD_LABEL } from '../utils/cullingKeys';
 import { getCataloguePathIndex } from '../utils/catalogueDelta';
 import { getSourceFolderLabel, isPathInsideSourceRoot } from '../utils/sourcePath';
 import { clampStops, getEffectiveExposureStops, getNormalizedExposureStops, normalizeExposureStops } from '../../shared/exposure';
@@ -6209,7 +6209,7 @@ export function ThumbnailGrid() {
           <div className="w-px h-4 bg-border" />
           <button
             disabled
-            className="px-3 py-1.5 text-[11px] text-text-faint opacity-40 cursor-not-allowed"
+            className="whitespace-nowrap px-3 py-1.5 text-[11px] text-text-faint opacity-40 cursor-not-allowed"
             title="Exposure normalization requires a non-original save format (JPEG / TIFF / HEIC)"
           >
             ⊕ Anchor
@@ -6286,8 +6286,8 @@ export function ThumbnailGrid() {
           {normalizeTargetPaths.length >= 2 && (
             <button
               onClick={handleMatchToMedian}
-              className="px-3 py-1.5 text-[11px] text-text-secondary hover:text-orange-400 hover:bg-orange-500/10 transition-colors"
-              title="Auto-normalize this batch by picking the median-exposure shot as the anchor and flagging the rest for normalization (Alt+A)"
+              className="whitespace-nowrap px-3 py-1.5 text-[11px] text-text-secondary hover:text-orange-400 hover:bg-orange-500/10 transition-colors"
+              title={`Auto-normalize this batch by picking the median-exposure shot as the anchor and flagging the rest for normalization (${isMacPlatform ? 'Option' : 'Alt'}+A)`}
             >
               Auto-norm
             </button>
@@ -6299,7 +6299,7 @@ export function ThumbnailGrid() {
           <div className="w-px h-4 bg-border" />
           <button
             disabled
-            className="px-3 py-1.5 text-[11px] text-text-faint opacity-40 cursor-not-allowed"
+            className="whitespace-nowrap px-3 py-1.5 text-[11px] text-text-faint opacity-40 cursor-not-allowed"
             title="Auto-normalize batch requires a non-original save format (JPEG / TIFF / HEIC)"
           >
             Auto-norm
@@ -6702,7 +6702,7 @@ export function ThumbnailGrid() {
         />
       )}
       {/* Unified header */}
-      <div className="shrink-0 px-2 py-1 flex items-center gap-1 border-b border-border">
+      <div className="shrink-0 px-2 py-1 flex flex-wrap items-center gap-1 border-b border-border">
         {canGoBack && (
           <button
             type="button"
@@ -6949,7 +6949,7 @@ export function ThumbnailGrid() {
             title="Group files by source subfolder. Keeps the selected sort order."
           >
             <svg className="w-3.5 h-3.5" viewBox="0 0 20 20" fill="currentColor">
-              <path fillRule="evenodd" d="M2 6a2 2 0 012-2h4l2 2h4a2 2 0 012 2v6a2 2 0 01-2-2V6z" clipRule="evenodd" />
+              <path fillRule="evenodd" d="M2 6a2 2 0 012-2h4l2 2h4a2 2 0 012 2v6a2 2 0 01-2 2H4a2 2 0 01-2-2V6z" clipRule="evenodd" />
             </svg>
           </button>
         </div>
@@ -7167,7 +7167,7 @@ export function ThumbnailGrid() {
       {/* Content */}
       <div className="flex-1 min-h-0">
         {viewMode === 'compare' ? (
-          <div className="h-full relative">
+          <div className="h-full relative" data-media-surface="">
             <CompareView
               files={compareDisplayFiles.map(liveReviewFile)}
               previewStopsByPath={comparePreviewStopsByPath}
@@ -7182,7 +7182,7 @@ export function ThumbnailGrid() {
             {floatingToolbar}
           </div>
         ) : viewMode === 'single' && focusedFile ? (
-          <div className="h-full relative">
+          <div className="h-full relative" data-media-surface="">
             <SingleView
               file={liveReviewFile(focusedFile)}
               files={files}
@@ -7236,7 +7236,7 @@ export function ThumbnailGrid() {
                 })}
               </div>
             </div>
-            <div className="flex-1 min-w-0 relative">
+            <div className="flex-1 min-w-0 relative" data-media-surface="">
               {focusedFile ? (
                 <SingleView
                   file={liveReviewFile(focusedFile)}

@@ -55,7 +55,7 @@ export function AutoImportPrompt() {
   if (checking || !show) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm">
+    <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm">
       <div className="relative bg-surface border border-border rounded-lg shadow-2xl p-5 max-w-sm w-full mx-4">
         <h2 className="text-sm font-semibold text-text mb-1">Auto-import when you plug in a card?</h2>
         <p className="text-xs text-text-secondary leading-relaxed mb-3">

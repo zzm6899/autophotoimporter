@@ -170,9 +170,16 @@ function ThumbnailCardInner({
       onKeyDown={handleKeyDown}
       onDoubleClick={() => onDoubleClickCard(index)}
     >
-      <div className={`relative bg-surface overflow-hidden ${
-        selected ? 'ring-2 ring-blue-500' : focused ? 'outline-2 outline-offset-2 outline-blue-500' : ''
-      }`}>
+      <div className="relative bg-surface overflow-hidden">
+        {/* Drawn inside the frame: offscreen-skipping clips anything outside the card. */}
+        {(selected || focused) && (
+          <div
+            data-card-ring={focused ? 'focused' : 'selected'}
+            className={`pointer-events-none absolute inset-0 z-40 ring-inset ${
+              selected && focused ? 'ring-4 ring-blue-400' : selected ? 'ring-2 ring-blue-500' : 'ring-[3px] ring-blue-500'
+            }`}
+          />
+        )}
         <div ref={containerRef} className="aspect-[4/3] relative flex items-center justify-center">
           {activeSrc ? (
             <img
@@ -398,9 +405,9 @@ function ThumbnailCardInner({
 
       {!compact && (
         <div className="mt-1 flex items-center justify-between px-0.5">
-          <span className="min-w-0 truncate font-mono text-[10px] text-text-secondary" title={file.name}>{file.name}</span>
+          <span className="max-w-full shrink-0 truncate font-mono text-[10px] text-text-secondary" title={file.name}>{file.name}</span>
           {/* Frame numbers identify the shot, so exposure details give way first. */}
-          <span className="ml-1 min-w-0 shrink-[999] truncate font-mono text-[9px] text-text-muted">
+          <span className="ml-1 min-w-0 truncate font-mono text-[9px] text-text-muted">
             {formatExposure(file) || formatFileSize(file.size)}
           </span>
         </div>

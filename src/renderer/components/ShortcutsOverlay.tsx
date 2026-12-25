@@ -147,7 +147,7 @@ export function ShortcutsOverlay({ onClose }: ShortcutsOverlayProps) {
         <div className="min-h-0 overflow-y-auto p-4 grid gap-4 lg:grid-cols-[1fr_1fr]">
           <div>
             <h3 className="text-[10px] font-semibold text-text-muted uppercase tracking-wider mb-2">Current Keybinds</h3>
-            <div className="grid grid-cols-[88px_1fr] gap-x-3 gap-y-2">
+            <div className="grid grid-cols-[124px_1fr] gap-x-3 gap-y-2">
               {visibleShortcuts.map(([key, label]) => (
                 <div key={key} className="contents">
                   <span className="text-[11px] font-mono text-text bg-surface-raised rounded px-1.5 py-0.5 text-center">{key}</span>
@@ -157,7 +157,7 @@ export function ShortcutsOverlay({ onClose }: ShortcutsOverlayProps) {
               {visibleShortcuts.length === 0 && <p className="col-span-2 text-xs text-text-muted">No matching shortcuts.</p>}
             </div>
             <h3 className="text-[10px] font-semibold text-text-muted uppercase tracking-wider mt-5 mb-2">Fixed Shortcuts</h3>
-            <div className="grid grid-cols-[88px_1fr] gap-x-3 gap-y-2">
+            <div className="grid grid-cols-[124px_1fr] gap-x-3 gap-y-2">
               {visibleFixedShortcuts.map(([key, label]) => (
                 <div key={key} className="contents">
                   <span className="text-[11px] font-mono text-text bg-surface-raised rounded px-1.5 py-0.5 text-center">{key}</span>

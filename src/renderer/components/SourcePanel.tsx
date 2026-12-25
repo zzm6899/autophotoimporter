@@ -314,7 +314,7 @@ export function SourcePanel() {
           {/* Detected volumes */}
           {volumes.length > 0 && (
             <div className="border-b border-border">
-              <div className="px-2.5 pb-1.5 space-y-1">
+              <div className="flex flex-wrap items-center justify-between gap-1 px-2.5 pb-1.5">
                 <span className="text-[10px] text-text-secondary">Detected Devices</span>
                 {isPro && volumes.filter((v) => v.hasDcim).length >= 2 ? (
                   <button
