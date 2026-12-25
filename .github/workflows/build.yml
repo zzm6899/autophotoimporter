@@ -65,6 +65,31 @@ jobs:
       - name: Download runtime models
         run: npm run models
 
+      # Informational only: real Windows and Mac load numbers in the job summary.
+      - name: Benchmark this runner
+        continue-on-error: true
+        timeout-minutes: 12
+        shell: bash
+        run: |
+          set +e
+          summary() {
+            {
+              echo "## $1"
+              shift
+              echo '```'
+              "$@" 2>&1 | tail -n 80
+              echo '```'
+              echo
+            } >> "$GITHUB_STEP_SUMMARY"
+          }
+          if [[ -f scripts/bench-providers.mjs ]]; then
+            summary "AI providers (${{ matrix.label }})" node scripts/bench-providers.mjs
+          fi
+          node scripts/bench-pipeline.mjs --images 16 >> "$GITHUB_STEP_SUMMARY"
+          UV_THREADPOOL_SIZE=8 node scripts/bench-pipeline.mjs --images 16 >> "$GITHUB_STEP_SUMMARY"
+          summary "Smoke fixtures (${{ matrix.label }})" npm run bench:smoke
+          exit 0
+
       - name: Resolve macOS signing mode
         id: mac-signing
         if: startsWith(matrix.os, 'macos') && startsWith(github.ref, 'refs/tags/')

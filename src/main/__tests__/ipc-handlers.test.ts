@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
 import path from 'node:path';
 import type { AppSession, ImportConfig, ImportLedger, ImportResult, MediaFile } from '../../shared/types';
 
@@ -151,6 +151,7 @@ vi.mock('../services/license', () => ({
 }));
 
 import {
+  macVolumeRoot,
   registerIpcHandlers,
   requestRendererSessionFlush,
   resolveTrustedFaceOrientation,
@@ -234,6 +235,14 @@ describe('trusted face orientation', () => {
   });
 });
 
+describe('macVolumeRoot', () => {
+  it('ejects the card when the import source was a folder on it', () => {
+    expect(macVolumeRoot('/Volumes/EOS_DIGITAL/DCIM/100CANON')).toBe('/Volumes/EOS_DIGITAL');
+    expect(macVolumeRoot('/Volumes/EOS_DIGITAL')).toBe('/Volumes/EOS_DIGITAL');
+    expect(macVolumeRoot('/Users/zac/Pictures')).toBe('/Users/zac/Pictures');
+  });
+});
+
 describe('IPC Handlers', () => {
   beforeEach(() => {
     mockHandle.mockClear();
@@ -272,6 +281,50 @@ describe('IPC Handlers', () => {
     mockGeneratePreview.mockResolvedValue('data:image/jpeg;base64,preview');
     mockSetRawPreviewCache.mockClear();
     mockSetRawPreviewQuality.mockClear();
+  });
+
+  describe('UPDATE_DOWNLOAD', () => {
+    const originalFetch = globalThis.fetch;
+    afterEach(() => {
+      globalThis.fetch = originalFetch;
+      vi.restoreAllMocks();
+    });
+
+    async function download(fileName: string, declaredBytes: number) {
+      mockCheckForUpdate.mockResolvedValue({
+        status: 'available', currentVersion: '1.1.0', latestVersion: '9.9.9',
+        downloadUrl: 'https://keptra.z2hs.au/api/v1/app/download/1?token=t',
+      });
+      mockOpen.mockResolvedValue({
+        write: vi.fn().mockResolvedValue(undefined),
+        sync: vi.fn().mockResolvedValue(undefined),
+        close: vi.fn().mockResolvedValue(undefined),
+      } as any);
+      const hops = [
+        new Response(null, { status: 302, headers: { location: `https://release-assets.githubusercontent.com/${fileName}` } }),
+        new Response('12345', { headers: {
+          'content-length': String(declaredBytes),
+          'content-disposition': `attachment; filename="${fileName}"`,
+        } }),
+      ];
+      globalThis.fetch = vi.fn(async () => hops.shift()!) as any;
+      await getHandler('update:check-now')({});
+      return getHandler('update:download')({});
+    }
+
+    it('rejects a truncated installer', async () => {
+      expect(await download('Keptra-9.9.9.exe', 9)).toEqual({ ok: false, message: expect.stringContaining('incomplete') });
+    });
+
+    it('does not hand an Apple Silicon DMG to an Intel Mac', async () => {
+      vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+      vi.spyOn(process, 'arch', 'get').mockReturnValue('x64');
+      expect(await download('Keptra-9.9.9-arm64.dmg', 5)).toEqual({ ok: false, message: expect.stringContaining('Apple Silicon') });
+    });
+
+    it('follows a GitHub release redirect to a complete installer', async () => {
+      expect(await download('Keptra-9.9.9.exe', 5)).toEqual({ ok: true });
+    });
   });
 
   describe('IMPORT_START', () => {

@@ -403,4 +403,34 @@ describe('CatalogService default storage', () => {
     expect(backup).toEqual(expect.objectContaining({ mediaFiles: 1, importOutcomes: 1 }));
     await catalog.close();
   });
+
+  it('lets a scan write land while missing entries are being pruned', async () => {
+    const catalog = await openCatalog(await tempCatalogDir());
+    await catalog.recordImportLedgerItems('ledger', Array.from({ length: 20 }, (_, index) => makeLedgerItem({
+      sourcePath: `/gone/${index}.JPG`, destFullPath: `/gone/out/${index}.JPG`,
+    })));
+    let pruning = true;
+    const prune = catalog.pruneMissingEntries().finally(() => { pruning = false; });
+    for (let index = 0; pruning; index++) {
+      await catalog.upsertMediaFiles([makeFile({ path: `/card-b/${index}.JPG` })]);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    expect((await prune).removedImportOutcomes).toBe(20);
+    await catalog.close();
+  });
+
+  it('indexes a whole card in slices without matching its own rows', async () => {
+    const catalog = await openCatalog(await tempCatalogDir());
+    const card = (name: string) => Array.from({ length: 1_200 }, (_, index) => makeFile({
+      path: `/${name}/IMG_${index}.JPG`, name: `IMG_${index % 1_100}.JPG`, size: index % 1_100, visualHash: undefined,
+    }));
+    let turns = 0;
+    const counter = setInterval(() => { turns++; }, 0);
+    const first = await catalog.upsertMediaFiles(card('card-a'), 'card-a');
+    clearInterval(counter);
+    expect(first).toMatchObject({ upserted: 1_200, duplicateCandidates: [] });
+    expect(turns).toBeGreaterThan(1);
+    expect((await catalog.upsertMediaFiles(card('card-b'), 'card-b')).duplicateCandidates).toHaveLength(1_200);
+    await catalog.close();
+  });
 });

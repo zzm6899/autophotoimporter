@@ -36,6 +36,12 @@ const RAW_PRIORITY_EXTENSIONS = new Set([
   '.dng',
 ]);
 
+// Photos deleted from an external drive, and NAS-generated thumbnails, sit in
+// these folders under real photo extensions. They are not part of the shoot.
+const SYSTEM_DIRECTORIES = new Set([
+  '$recycle.bin', 'recycler', 'system volume information', '@eadir', '#recycle', '@recycle',
+]);
+
 export interface FileScanDiagnostics {
   filesFound: number;
   hiddenOrSystemEntriesSkipped: number;
@@ -91,7 +97,7 @@ async function walkDirectory(
   for (const entry of entries) {
     if (signal.aborted) return;
 
-    if (entry.name.startsWith('.')) {
+    if (entry.name.startsWith('.') || (entry.isDirectory() && SYSTEM_DIRECTORIES.has(entry.name.toLowerCase()))) {
       diagnostics.hiddenOrSystemEntriesSkipped++;
       continue;
     }
