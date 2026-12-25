@@ -108,6 +108,40 @@ The upstream NanoDet model is trained/evaluated on COCO. COCO image and dataset
 terms remain separate from the Apache-2.0 model-directory license. Keptra uses
 only the person class in the production culling cascade.
 
+## Open/closed-eye evidence
+
+Two small, separately trained classifiers judge landmark-aligned eye patches.
+Keptra reports closed eyes only when both agree, and reports unknown whenever
+the eyes are small, turned, cropped, or ambiguous. Both files are redistributed
+unchanged and live in this directory rather than `models/`.
+
+### OCEC-S
+
+- File: `open_closed_eye_ocec_s.onnx`
+- Purpose: open/closed-eye classifier
+- Upstream file: `ocec_s.onnx`, release `onnx`, https://github.com/PINTO0309/OCEC/releases/download/onnx/ocec_s.onnx
+- Repository revision reviewed: `4195c0305970decbdc2e9e6095824ac4baa8b1b8`
+- SHA-256: `9a346a08b256ad70725044cd2aa582858e108c6f45d42a9c3415afc604ba9b64`
+- License: MIT, Copyright (c) 2025 Katsuya Hyodo; see `OCEC-MIT.txt`
+
+The project trains on eye crops extracted from an open/closed-eye image dataset
+and its author's own video. Dataset terms are separate from the MIT license.
+
+### open-closed-eye-0001
+
+- File: `open_closed_eye_0001.onnx`
+- Purpose: independent confirmation before eyes are reported closed
+- Upstream: Open Model Zoo 2022.1 `open-closed-eye-0001`, https://storage.openvinotoolkit.org/repositories/open_model_zoo/public/2022.1/open-closed-eye-0001/open_closed_eye.onnx
+- Pinned Open Model Zoo revision: `2516e46a0b2d2633387f36fbb53f52cdf148f2ea`
+- SHA-256: `4daa100034482525a26c9afb9297c16580a531189e66e3d2b2ac7d32becfd593`
+- License: Apache License 2.0; full text in `SFace-Apache-2.0.txt`
+- Project: https://github.com/openvinotoolkit/open_model_zoo/tree/2022.1.0/models/public/open-closed-eye-0001
+
+The model card names the MRL Eye Dataset as training data; its terms remain
+separate from the Apache-2.0 license. The card lists the outputs as
+[open, closed], but Intel's own demo and Keptra's measurements show the second
+value is the open probability.
+
 ## Evaluation-only detector candidate
 
 YOLOX-S remains unbundled and cannot enter the production detector cascade. It

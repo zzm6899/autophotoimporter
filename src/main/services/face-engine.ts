@@ -29,7 +29,12 @@ import { readFile, stat as statFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { app } from 'electron';
 import { log } from '../logger';
-import { disposePoseEngine, estimatePosesDetailed, isPoseAnalysisEnabled } from './pose-engine';
+import {
+  configurePoseGpuAcceleration,
+  disposePoseEngine,
+  estimatePosesDetailed,
+  isPoseAnalysisEnabled,
+} from './pose-engine';
 import {
   disposeImagePreprocessSupervisor,
   clearImagePreprocessQuarantine,
@@ -40,13 +45,39 @@ import {
   type PreparedPersonTensor,
 } from './image-preprocess-supervisor';
 import {
+  EYE_STATE_MODEL_IDENTITIES,
   FACE_MODEL_IDENTITIES,
   FACE_PIPELINE_FINGERPRINT,
   type FaceModelRole,
 } from './face-model-manifest';
 import type { PoseKeypoints } from '../../shared/types';
+import { getOrtRuntime, getOrtRuntimeDiagnostics, type OrtModule } from './ort-runtime';
+import {
+  coreMlCandidate,
+  cpuThreadCount,
+  createCoreMlGatedSession,
+  type InferenceProvider,
+} from './inference-providers';
+import {
+  classifyFaceEyes,
+  confirmClosedEyes,
+  eyeDecodeDimension,
+  eyeGeometry,
+  sampleFaceEyePatches,
+  writeEyeConfirmTensor,
+  writeEyeTensor,
+  EYE_CONFIRM_BYTES,
+  EYE_CONFIRM_SIZE,
+  EYE_PATCHES_PER_FACE,
+  EYE_PATCH_BYTES,
+  EYE_PATCH_HEIGHT,
+  EYE_PATCH_WIDTH,
+  EYE_STATE_POLICY,
+  type EyeState,
+} from './eye-state';
 import {
   DetectorCandidateRuntime,
+  candidateSessionOptions,
   type CandidateDetection,
   type NanoDetDecodeOptions,
   type PreparedDetectorInput,
@@ -57,48 +88,7 @@ import {
   type ProductionFastDetectorRole,
 } from './detector-model-manifest';
 
-// onnxruntime-node is a native addon — it must be outside the asar.
-// The forge config sets unpackDir for it. Require at runtime to avoid
-// Vite trying to bundle it (it's CJS with a native .node binary).
-type OrtModule = {
-  InferenceSession: {
-    create: (modelPath: string, options: Record<string, unknown>) => Promise<any>;
-  };
-  Tensor: new (type: string, data: Float32Array | Uint8Array, dims: number[]) => any;
-};
-
-let ort: OrtModule | null = null;
-
-function getOrt(): OrtModule {
-  if (!ort) {
-    // In a packaged app, onnxruntime-node is unpacked to app.asar.unpacked by
-    // @electron-forge/plugin-auto-unpack-natives. We must require it via the
-    // absolute filesystem path so Node can dlopen the native .node binary —
-    // a bare require('onnxruntime-node') resolves into the asar bundle and fails.
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { app: electronApp } = require('electron') as typeof import('electron');
-    if (electronApp.isPackaged) {
-      // onnxruntime-node is copied as an extraResource into resources/onnxruntime-node/
-      // This is the only reliable way to ship a native addon with Vite + electron-forge,
-      // since Vite externalizes the module so asar unpackDir never fires.
-      const ortPath = path.join(process.resourcesPath, 'onnxruntime-node', 'dist', 'index.js');
-      if (existsSync(ortPath)) {
-        // eslint-disable-next-line @typescript-eslint/no-var-requires
-        ort = require(ortPath) as OrtModule;
-      } else {
-        throw new Error(
-          `onnxruntime-node not found at expected resource path.\n` +
-          `Tried: ${ortPath}`,
-        );
-      }
-    } else {
-      // Dev mode — normal resolution works fine
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      ort = require('onnxruntime-node') as OrtModule;
-    }
-  }
-  return ort;
-}
+const getOrt = getOrtRuntime;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -116,6 +106,10 @@ export interface FaceBox {
   eyeScore?: number;
   /** Normalized 0..1 sharpness/contrast signal across both eye regions. */
   eyeSharpness?: number;
+  /** Open/closed evidence; absent when the face was not evaluated. */
+  eyeState?: EyeState;
+  /** Lower of both eyes' open probabilities; absent for `unknown`. */
+  eyeOpenConfidence?: number;
 }
 
 export interface FaceLandmarkPoint {
@@ -458,8 +452,8 @@ export interface ProductionFastDetectorRuntimeStatus {
   active: boolean;
   faceModel: string;
   personModel: string;
-  faceProvider?: 'cpu' | 'dml';
-  personProvider?: 'cpu' | 'dml';
+  faceProvider?: InferenceProvider;
+  personProvider?: InferenceProvider;
   faceRuns: number;
   personRuns: number;
   ssdFallbacks: number;
@@ -544,6 +538,31 @@ async function trackProductionFastInference<T>(
   }
 }
 
+async function createProductionFastRuntime(
+  role: ProductionFastDetectorRole,
+  modelFilePath: string,
+  provider: 'cpu' | 'dml',
+): Promise<DetectorCandidateRuntime> {
+  const model = getProductionFastDetector(role);
+  const runtime = getOrt();
+  if (provider !== 'cpu' || !coreMlCandidate(gpuFaceAccelerationEnabled)) {
+    return DetectorCandidateRuntime.create(model, modelFilePath, provider, {
+      dmlDeviceId, ort: runtime, intraOpThreads: cpuThreadCount(),
+    });
+  }
+  // The caller resolved this path by pinned digest immediately beforehand.
+  const gated = await createCoreMlGatedSession(
+    runtime,
+    modelFilePath,
+    candidateSessionOptions('cpu', cpuThreadCount()),
+    { type: 'float32', dims: model.input.dimensions, scale: role === 'face' ? 255 : 1 },
+  );
+  log.info(`[face-engine] ${model.id} provider:`, gated.provider, JSON.stringify({
+    cpuAvgMs: gated.cpuAvgMs, coremlAvgMs: gated.coremlAvgMs, fallbackReason: gated.fallbackReason,
+  }));
+  return DetectorCandidateRuntime.fromVerifiedSession(model, gated.provider, gated.session, runtime);
+}
+
 async function createProductionFastBundle(
   provider: 'cpu' | 'dml',
   facePath: string,
@@ -551,12 +570,8 @@ async function createProductionFastBundle(
   generation: number,
 ): Promise<ProductionFastDetectorBundle> {
   const settled = await Promise.allSettled([
-    DetectorCandidateRuntime.create(
-      getProductionFastDetector('face'), facePath, provider, { dmlDeviceId },
-    ),
-    DetectorCandidateRuntime.create(
-      getProductionFastDetector('person'), personPath, provider, { dmlDeviceId },
-    ),
+    createProductionFastRuntime('face', facePath, provider),
+    createProductionFastRuntime('person', personPath, provider),
   ]);
   const failed = settled.find((entry): entry is PromiseRejectedResult => entry.status === 'rejected');
   if (failed) {
@@ -645,7 +660,7 @@ async function getProductionFastDetectorBundle(): Promise<ProductionFastDetector
         productionFastDetectorRetryAt = Number.POSITIVE_INFINITY;
         log.info('[face-engine] verified production fast detector pair active:',
           getProductionFastDetector('face').id, '+', getProductionFastDetector('person').id,
-          `(${selectedProvider})`);
+          `(${loadedFace.provider}+${loadedPerson.provider}, requested ${selectedProvider})`);
         return bundle;
       } catch (error) {
         if (loadGeneration !== productionFastDetectorGeneration) return null;
@@ -676,7 +691,7 @@ async function getProductionFastDetectorBundle(): Promise<ProductionFastDetector
   return productionFastDetectorPromise;
 }
 
-export type FaceInferenceStage = 'detector' | 'embedder' | 'person';
+export type FaceInferenceStage = 'detector' | 'embedder' | 'person' | 'eyes';
 export type FaceInferenceErrorCode =
   | 'FACE_INFERENCE_TIMEOUT'
   | 'FACE_INFERENCE_FAILED'
@@ -856,9 +871,11 @@ const embedderInferenceCircuit = new FaceInferenceCircuit('embedder', 1);
 const personInferenceCircuit = new FaceInferenceCircuit('person', 1);
 const fastFaceInferenceCircuit = new FaceInferenceCircuit('detector', 1);
 const fastPersonInferenceCircuit = new FaceInferenceCircuit('person', 1);
+const eyeInferenceCircuit = new FaceInferenceCircuit('eyes', 1);
 const DETECTOR_INFERENCE_TIMEOUT_MS = 12_000;
 const PERSON_INFERENCE_TIMEOUT_MS = 12_000;
 const EMBEDDER_INFERENCE_TIMEOUT_MS = 8_000;
+const EYE_INFERENCE_TIMEOUT_MS = 5_000;
 const INFERENCE_RELEASE_TIMEOUT_MS = 2_000;
 
 function resetFaceInferenceCircuits(detail: string): void {
@@ -867,6 +884,7 @@ function resetFaceInferenceCircuits(detail: string): void {
   personInferenceCircuit.reset(detail);
   fastFaceInferenceCircuit.reset(detail);
   fastPersonInferenceCircuit.reset(detail);
+  eyeInferenceCircuit.reset(detail);
 }
 
 async function bestEffortBoundedRelease(
@@ -903,6 +921,7 @@ export interface FaceProviderDiagnostic {
   avgInferenceMs?: number;
   cpuAvgInferenceMs?: number;
   dmlAvgInferenceMs?: number;
+  coremlAvgInferenceMs?: number;
   deviceId?: number;
   fallbackReason?: string;
 }
@@ -924,6 +943,7 @@ let dmlDeviceId: number | undefined;
 export function configureGpuAcceleration(enabled: boolean): void {
   const changed = gpuFaceAccelerationEnabled !== enabled;
   gpuFaceAccelerationEnabled = enabled;
+  configurePoseGpuAcceleration(enabled);
   if (changed && sessionLoadPromise) void disposeFaceEngine().catch(() => undefined);
 }
 
@@ -990,7 +1010,7 @@ function sessionOptions(provider: 'cpu' | 'dml', cpuCount: number): Record<strin
       : [provider],
     graphOptimizationLevel: cpuOptimizationMode ? 'basic' : 'all',
     intraOpNumThreads: provider === 'cpu'
-      ? (cpuOptimizationMode ? 2 : Math.min(cpuCount, 6))
+      ? (cpuOptimizationMode ? 2 : cpuThreadCount(cpuCount))
       : 1,
     interOpNumThreads: 1,
     logSeverityLevel: 3,
@@ -1070,6 +1090,29 @@ async function createBenchmarkedSession(
   cpuCount: number,
 ): Promise<{ session: any; inputName: string; diagnostic: FaceProviderDiagnostic }> {
   const cpuStart = Date.now();
+  // UltraFace and SSD are rare fallbacks on macOS; only identity embedding is
+  // worth a CoreML compile here. YuNet and NanoDet are gated in the fast pair.
+  if (model === 'embedder' && coreMlCandidate(gpuFaceAccelerationEnabled)) {
+    const gated = await createCoreMlGatedSession(
+      runtime, modelFilePath, sessionOptions('cpu', cpuCount),
+      { type: 'float32', dims: [1, 3, EMBED_H, EMBED_W], scale: 255 },
+    );
+    const inputName = gated.session.inputNames[0] ?? 'input';
+    return {
+      session: gated.session,
+      inputName,
+      diagnostic: {
+        model,
+        provider: gated.provider,
+        inputName,
+        loadMs: Date.now() - cpuStart,
+        avgInferenceMs: gated.provider === 'coreml' ? gated.coremlAvgMs : gated.cpuAvgMs,
+        cpuAvgInferenceMs: gated.cpuAvgMs,
+        coremlAvgInferenceMs: gated.coremlAvgMs,
+        fallbackReason: gated.fallbackReason,
+      },
+    };
+  }
   let cpuSession: any | null = null;
   let cpuLoadMs: number;
   let cpuAvgInferenceMs: number;
@@ -1239,7 +1282,7 @@ async function loadSessions(): Promise<void> {
       providerDiagnostics.person = person?.diagnostic ?? { model: 'person', provider: 'disabled', fallbackReason: 'Person detection disabled in settings.' };
 
       const providers = [detector.diagnostic.provider, embedder?.diagnostic.provider, person?.diagnostic.provider].filter(Boolean) as string[];
-      gpuAvailable = providers.includes('dml');
+      gpuAvailable = providers.includes('dml') || providers.includes('coreml');
       actualExecutionProvider = new Set(providers).size === 1 ? providers[0] : providers.join('+');
       log.info('[face-engine] Sessions loaded - EP:', actualExecutionProvider, JSON.stringify(providerDiagnostics));
     } catch (e) {
@@ -1251,10 +1294,69 @@ async function loadSessions(): Promise<void> {
   return loading;
 }
 
+interface EyeSessions { classifier: any; confirmation: any }
+let eyeSessions: EyeSessions | null = null;
+let eyeSessionPromise: Promise<EyeSessions | null> | null = null;
+let eyeModelFailure: string | undefined;
+
+async function resolveVerifiedEyeModel(role: keyof EyeSessions): Promise<string> {
+  const identity = EYE_STATE_MODEL_IDENTITIES[role];
+  const relative = path.join('third_party', identity.fileName);
+  const candidates = app.isPackaged
+    ? [path.join(process.resourcesPath, relative)]
+    : [path.join(__dirname, '..', '..', '..', relative), path.join(process.cwd(), relative)];
+  for (const candidate of candidates) {
+    if (existsSync(candidate) && await verifyModelFileDigest(candidate, identity.sha256)) return candidate;
+  }
+  throw new Error(`verified eye-state model is unavailable: ${identity.fileName}`);
+}
+
+async function releaseEyeSessions(sessions: Partial<EyeSessions> | null): Promise<void> {
+  await Promise.all(Object.values(sessions ?? {}).map((session) =>
+    bestEffortBoundedRelease('eye session', session?.release ? () => session.release() : undefined)));
+}
+
+/** Null means eye state is unavailable; every other face signal still works. */
+function loadEyeSessions(): Promise<EyeSessions | null> {
+  if (eyeSessionPromise) return eyeSessionPromise;
+  const loadGeneration = sessionLoadGeneration;
+  const loading = (async () => {
+    const partial: Partial<EyeSessions> = {};
+    try {
+      for (const role of ['classifier', 'confirmation'] as const) {
+        // Sub-millisecond patches: thread fan-out or a GPU round trip costs more.
+        partial[role] = await getOrt().InferenceSession.create(await resolveVerifiedEyeModel(role), {
+          executionProviders: ['cpu'],
+          graphOptimizationLevel: 'all',
+          intraOpNumThreads: 1,
+          interOpNumThreads: 1,
+          logSeverityLevel: 3,
+        });
+      }
+      if (loadGeneration !== sessionLoadGeneration) {
+        await releaseEyeSessions(partial);
+        return null;
+      }
+      eyeSessions = partial as EyeSessions;
+      eyeModelFailure = undefined;
+      return eyeSessions;
+    } catch (error) {
+      eyeModelFailure = error instanceof Error ? error.message : String(error);
+      await releaseEyeSessions(partial);
+      log.warn('[face-engine] open/closed-eye analysis unavailable:', eyeModelFailure);
+      return null;
+    }
+  })();
+  eyeSessionPromise = loading;
+  return loading;
+}
+
 export async function disposeFaceEngine(): Promise<void> {
   sessionLoadGeneration++;
   disposeImagePreprocessSupervisor();
-  const [d, e, p] = [detectorSession, embedderSession, personSession];
+  const [d, e, p, eye] = [detectorSession, embedderSession, personSession, eyeSessions];
+  eyeSessions = null;
+  eyeSessionPromise = null;
   const fastPromise = productionFastDetectorPromise;
   productionFastDetectorGeneration++;
   const pendingRetiredFastRelease = retiredProductionFastRelease;
@@ -1296,6 +1398,7 @@ export async function disposeFaceEngine(): Promise<void> {
     bestEffortBoundedRelease('detector session', d?.release ? () => d.release() : undefined),
     bestEffortBoundedRelease('embedder session', e?.release ? () => e.release() : undefined),
     bestEffortBoundedRelease('person session', p?.release ? () => p.release() : undefined),
+    releaseEyeSessions(eye),
     bestEffortBoundedRelease('pose engine', () => poseDisposePromise),
     Promise.race([
       Promise.all([fastCleanupPromise, pendingRetiredFastRelease]),
@@ -1317,7 +1420,7 @@ export function isGpuAvailable(): boolean | null {
  * Call this at app startup so the first real analyzeFaces() call is fast.
  */
 export async function prewarmFaceEngine(): Promise<void> {
-  await Promise.all([loadSessions(), getProductionFastDetectorBundle()]);
+  await Promise.all([loadSessions(), getProductionFastDetectorBundle(), loadEyeSessions()]);
 }
 
 /** Backwards-compatible capability probe used by diagnostics/IPC. */
@@ -2139,6 +2242,142 @@ export async function annotateEyeDetail(
   };
 }
 
+async function confirmEyeProbabilities(session: any, facePatch: Uint8Array): Promise<number[]> {
+  const probabilities: number[] = [];
+  for (let eye = 0; eye < 2; eye++) {
+    const start = EYE_PATCH_BYTES * EYE_PATCHES_PER_FACE + eye * EYE_CONFIRM_BYTES;
+    const data = new Float32Array(EYE_CONFIRM_BYTES);
+    writeEyeConfirmTensor(facePatch.subarray(start, start + EYE_CONFIRM_BYTES), data);
+    // The upstream graph has a fixed batch size of one.
+    const tensor = new (getOrt().Tensor)('float32', data, [1, 3, EYE_CONFIRM_SIZE, EYE_CONFIRM_SIZE]);
+    const result = await eyeInferenceCircuit.run<Record<string, any>>(
+      () => session.run({ [session.inputNames[0]]: tensor }), EYE_INFERENCE_TIMEOUT_MS,
+    );
+    probabilities.push(Number(result[Object.keys(result)[0]].data[1]));
+  }
+  return probabilities;
+}
+
+/** Bound classifier and crop work in crowds; the largest faces decide a cull. */
+const MAX_EYE_STATE_FACES = 24;
+
+/**
+ * Attach open/closed evidence to faces with YuNet landmarks. Optional by
+ * design: any failure leaves the boxes without eye state and never fails the
+ * photo or its other signals.
+ */
+async function annotateEyeState(input: {
+  imagePath: string;
+  orientation: ExifOrientation;
+  boxes: FaceBox[];
+  landmarks: Array<FaceLandmarks | null>;
+  surface: { width: number; height: number; bitmap: () => Buffer };
+  sourceWidth: number;
+  sourceHeight: number;
+}): Promise<FaceBox[]> {
+  const { boxes, landmarks, surface } = input;
+  try {
+    const sessions = await loadEyeSessions();
+    if (!sessions) return boxes;
+    const selected = boxes
+      .map((box, index) => ({ index, area: box.width * box.height, score: box.score, points: landmarks[index] }))
+      .filter((face): face is typeof face & { points: FaceLandmarks } => !!face.points && face.score >= 0.8)
+      .sort((left, right) => right.area - left.area)
+      .slice(0, MAX_EYE_STATE_FACES);
+    if (selected.length === 0) return boxes;
+
+    const patches = new Map<number, Uint8Array>();
+    const pending: typeof selected = [];
+    const pendingInterocular: number[] = [];
+    for (const face of selected) {
+      const geometry = eyeGeometry(face.points, surface.width, surface.height);
+      if (!geometry || Math.abs(geometry.yaw) > EYE_STATE_POLICY.maxYaw) continue;
+      pending.push(face);
+      pendingInterocular.push(geometry.interocularPx);
+    }
+    // Group shots leave eyes only a few pixels wide on the 1024px surface.
+    // Sample those from a larger decode in the preprocessing process, which
+    // returns just the 40x24 patches rather than another full bitmap.
+    // Distant bystanders behind a larger subject are not worth that decode.
+    const largestInterocular = Math.max(0, ...pendingInterocular);
+    const decodeDimension = eyeDecodeDimension(
+      pendingInterocular.filter((value) => value >= largestInterocular * 0.35),
+      Math.max(surface.width, surface.height),
+      Math.max(input.sourceWidth, input.sourceHeight),
+    );
+    if (decodeDimension !== null) {
+      const source = await resolvePreprocessSource(input.imagePath, input.orientation);
+      const detailed = await getImagePreprocessSupervisor().prepare({
+        imagePath: input.imagePath,
+        sourcePath: source.sourcePath !== input.imagePath ? source.sourcePath : undefined,
+        inputBuffer: source.inputBuffer,
+        extractEmbeddedJpeg: source.extractEmbeddedJpeg,
+        useSourceOrientation: source.useSourceOrientation,
+        orientation: source.orientation,
+        includeDetectorTensor: false,
+        includeAnalysisSurface: false,
+        includePersonTensors: false,
+        eyeFaces: pending.map((face) => face.points.map((point) => ({ x: point.x, y: point.y }))),
+        eyeDecodeDimension: decodeDimension,
+      }).catch((error) => {
+        log.warn('[face-engine] detailed eye decode failed; using the analysis surface:',
+          error instanceof Error ? error.message : String(error));
+        return null;
+      });
+      detailed?.eyePatches?.forEach((patch, position) => {
+        if (patch) patches.set(pending[position].index, patch);
+      });
+    }
+    for (const face of pending) {
+      if (patches.has(face.index)) continue;
+      const patch = sampleFaceEyePatches({
+        data: surface.bitmap(), width: surface.width, height: surface.height,
+        channels: 4, bgr: IS_BGRA_PLATFORM,
+      }, face.points);
+      if (patch) patches.set(face.index, patch);
+    }
+
+    const states = new Map<number, ReturnType<typeof classifyFaceEyes>>();
+    if (patches.size > 0) {
+      const values = EYE_PATCH_BYTES * EYE_PATCHES_PER_FACE;
+      const tensorData = new Float32Array(patches.size * values);
+      let offset = 0;
+      for (const patch of patches.values()) {
+        for (let index = 0; index < EYE_PATCHES_PER_FACE; index++) {
+          const start = index * EYE_PATCH_BYTES;
+          writeEyeTensor(patch.subarray(start, start + EYE_PATCH_BYTES), tensorData, offset);
+          offset += EYE_PATCH_BYTES;
+        }
+      }
+      const tensor = new (getOrt().Tensor)('float32', tensorData, [
+        patches.size * EYE_PATCHES_PER_FACE, 3, EYE_PATCH_HEIGHT, EYE_PATCH_WIDTH,
+      ]);
+      const result = await eyeInferenceCircuit.run<Record<string, any>>(
+        () => sessions.classifier.run({ [sessions.classifier.inputNames[0]]: tensor }), EYE_INFERENCE_TIMEOUT_MS,
+      );
+      const probabilities = result[Object.keys(result)[0]].data as Float32Array;
+      let position = 0;
+      for (const [index, patch] of patches) {
+        const state = classifyFaceEyes(
+          probabilities.subarray(position, position + EYE_PATCHES_PER_FACE),
+        );
+        position += EYE_PATCHES_PER_FACE;
+        states.set(index, state.eyeState === 'closed'
+          ? confirmClosedEyes(state, await confirmEyeProbabilities(sessions.confirmation, patch))
+          : state);
+      }
+    }
+    const evaluated = new Set(selected.map((face) => face.index));
+    return boxes.map((box, index) => evaluated.has(index)
+      ? { ...box, ...(states.get(index) ?? { eyeState: 'unknown' as const }) }
+      : box);
+  } catch (error) {
+    log.warn('[face-engine] optional eye-state stage failed:',
+      error instanceof Error ? error.message : String(error));
+    return boxes;
+  }
+}
+
 function faceBoxesFromDetectorResult(result: Record<string, any>): FaceBox[] {
   // Output names vary by export — try common variants.
   const scoresKey = Object.keys(result).find((k) => k.includes('score') || k.includes('conf')) ?? Object.keys(result)[0];
@@ -2680,6 +2919,152 @@ async function runYuNetFastPass(
   };
 }
 
+const TILE_FRACTION = 0.6;
+/** Below this many letterboxed pixels YuNet's recall falls away quickly. */
+const TILE_SMALL_FACE_PX = 28;
+
+/**
+ * YuNet sees the whole frame at 640px, where people at the back of a group are
+ * only 10-25px wide. Look closer only when the first pass already proves a
+ * group with small faces; portraits and landscapes keep the single pass.
+ */
+export function shouldTileFaceDetection(
+  boxes: readonly FaceBox[],
+  width: number,
+  height: number,
+): boolean {
+  const longSide = Math.max(width, height);
+  // Past a couple of dozen faces it is an audience, not a group to judge.
+  if (longSide < 960 || boxes.length < 3 || boxes.length > 24) return false;
+  return boxes.some((box) =>
+    Math.max(box.width * width, box.height * height) * 640 / longSide < TILE_SMALL_FACE_PX);
+}
+
+/** Letterboxed YuNet tensor (BGR, 0..255) for one region of the 4-channel surface. */
+export function yuNetTileTensor(
+  bitmap: Uint8Array,
+  surfaceWidth: number,
+  tile: { left: number; top: number; width: number; height: number },
+  bgra: boolean,
+): PreparedDetectorInput {
+  const size = 640;
+  const plane = size * size;
+  const scale = Math.min(size / tile.width, size / tile.height);
+  const resizedWidth = Math.min(size, Math.round(tile.width * scale));
+  const resizedHeight = Math.min(size, Math.round(tile.height * scale));
+  const padLeft = Math.floor((size - resizedWidth) / 2);
+  const padTop = Math.floor((size - resizedHeight) / 2);
+  const data = new Float32Array(plane * 3);
+  const blue = bgra ? 0 : 2;
+  const red = bgra ? 2 : 0;
+  // Tiles are resampled by at most a few percent, so bilinear is sufficient.
+  for (let y = 0; y < resizedHeight; y++) {
+    const sourceY = Math.max(0, Math.min(tile.height - 1.001, (y + 0.5) / scale - 0.5));
+    const rowTop = Math.floor(sourceY);
+    const fy = sourceY - rowTop;
+    const top = ((tile.top + rowTop) * surfaceWidth + tile.left) * 4;
+    const stride = surfaceWidth * 4;
+    let target = (y + padTop) * size + padLeft;
+    for (let x = 0; x < resizedWidth; x++, target++) {
+      const sourceX = Math.max(0, Math.min(tile.width - 1.001, (x + 0.5) / scale - 0.5));
+      const column = Math.floor(sourceX);
+      const fx = sourceX - column;
+      const a = top + column * 4;
+      const w00 = (1 - fx) * (1 - fy);
+      const w10 = fx * (1 - fy);
+      const w01 = (1 - fx) * fy;
+      const w11 = fx * fy;
+      data[target] = bitmap[a + blue] * w00 + bitmap[a + 4 + blue] * w10 +
+        bitmap[a + stride + blue] * w01 + bitmap[a + stride + 4 + blue] * w11;
+      data[plane + target] = bitmap[a + 1] * w00 + bitmap[a + 5] * w10 +
+        bitmap[a + stride + 1] * w01 + bitmap[a + stride + 5] * w11;
+      data[plane * 2 + target] = bitmap[a + red] * w00 + bitmap[a + 4 + red] * w10 +
+        bitmap[a + stride + red] * w01 + bitmap[a + stride + 4 + red] * w11;
+    }
+  }
+  return {
+    data,
+    dimensions: [1, 3, size, size],
+    transform: {
+      sourceWidth: tile.width, sourceHeight: tile.height, targetWidth: size, targetHeight: size,
+      resizedWidth, resizedHeight, padLeft, padTop,
+    },
+  };
+}
+
+/** Add faces found only by the closer look; existing boxes are never changed. */
+export function mergeTileFaces(
+  base: FastFacePass,
+  tiles: ReadonlyArray<{
+    left: number; top: number; width: number; height: number;
+    detections: readonly CandidateDetection[];
+  }>,
+  width: number,
+  height: number,
+): FastFacePass {
+  const boxes = [...base.boxes];
+  const landmarks = [...base.landmarks];
+  const found: Array<{ box: FaceBox; points: FaceLandmarks }> = [];
+  const edge = 3;
+  for (const tile of tiles) {
+    for (const detection of tile.detections) {
+      if (detection.landmarks?.length !== 5) continue;
+      const x = detection.x * tile.width;
+      const y = detection.y * tile.height;
+      const right = x + detection.width * tile.width;
+      const bottom = y + detection.height * tile.height;
+      // A face cut by an interior seam is complete in the overlapping tile.
+      if ((tile.left > 0 && x < edge) || (tile.top > 0 && y < edge) ||
+        (tile.left + tile.width < width && right > tile.width - edge) ||
+        (tile.top + tile.height < height && bottom > tile.height - edge)) continue;
+      found.push({
+        box: {
+          x: (tile.left + x) / width, y: (tile.top + y) / height,
+          width: (right - x) / width, height: (bottom - y) / height, score: detection.score,
+        },
+        points: detection.landmarks.map((point) => ({
+          x: (tile.left + point.x * tile.width) / width,
+          y: (tile.top + point.y * tile.height) / height,
+        })) as unknown as FaceLandmarks,
+      });
+    }
+  }
+  const raw = (box: FaceBox): RawBox => ({
+    x1: box.x, y1: box.y, x2: box.x + box.width, y2: box.y + box.height, score: box.score,
+  });
+  found.sort((left, right) => right.box.score - left.box.score);
+  for (const candidate of found) {
+    if (boxes.some((box) => iou(raw(box), raw(candidate.box)) > IOU_THRESHOLD)) continue;
+    boxes.push(candidate.box);
+    landmarks.push(candidate.points);
+  }
+  return { boxes, landmarks };
+}
+
+async function runYuNetTiles(
+  bundle: ProductionFastDetectorBundle,
+  base: FastFacePass,
+  bitmap: Uint8Array,
+  width: number,
+  height: number,
+): Promise<FastFacePass> {
+  const tileWidth = Math.round(width * TILE_FRACTION);
+  const tileHeight = Math.round(height * TILE_FRACTION);
+  const tiles = [];
+  for (const top of [0, height - tileHeight]) {
+    for (const left of [0, width - tileWidth]) {
+      const tile = { left, top, width: tileWidth, height: tileHeight };
+      const input = yuNetTileTensor(bitmap, width, tile, IS_BGRA_PLATFORM);
+      const result = await fastFaceInferenceCircuit.run(
+        () => trackProductionFastInference(bundle, () => bundle.face.runPrepared(input)),
+        DETECTOR_INFERENCE_TIMEOUT_MS,
+      );
+      tiles.push({ ...tile, detections: result.detections });
+    }
+  }
+  return mergeTileFaces(base, tiles, width, height);
+}
+
 function mergePersonBoxes(...groups: FaceBox[][]): FaceBox[] {
   const raw = groups.flat().map((box) => ({
     x1: box.x,
@@ -2943,6 +3328,7 @@ async function embedFace(
   box: FaceBox,
   cachedImg?: Electron.NativeImage,
   landmarks?: FaceLandmarks | null,
+  sharedBitmap?: () => Buffer,
 ): Promise<Float32Array> {
   const session = embedderSession;
   if (!session) throw new Error('Face engine not loaded');
@@ -2953,7 +3339,8 @@ async function embedFace(
 
   let bitmap: Buffer;
   if (landmarks) {
-    const sourceBitmap = (img.toBitmap?.() ?? img.getBitmap()) as unknown as Buffer;
+    const sourceBitmap = sharedBitmap?.() ??
+      (img.toBitmap?.() ?? img.getBitmap()) as unknown as Buffer;
     bitmap = alignFaceBitmapForSFace(sourceBitmap, imgW, imgH, landmarks);
   } else {
     // Verified legacy fallback: preserve the established padded box crop.
@@ -3012,6 +3399,7 @@ let _decodeTotalMs = 0;
 let _detectTotalMs = 0;
 let _embedTotalMs = 0;
 let _personRefinementCount = 0;
+let groupFaceTilePasses = 0;
 const personRefinementReasons = new Map<string, number>();
 
 // Per-image inference timeout. Preprocessing itself has a stronger hard limit:
@@ -3193,13 +3581,17 @@ export function getFaceEngineRuntimeDiagnostics() {
   return {
     preprocessing: getImagePreprocessSupervisorDiagnostics(),
     analysisSurfaces: getAnalysisSurfaceCacheDiagnostics(),
+    inferenceRuntime: getOrtRuntimeDiagnostics(),
+    eyeState: { available: eyeSessions !== null, failure: eyeModelFailure },
     inferenceCircuits: {
       detector: detectorInferenceCircuit.diagnostics(),
       embedder: embedderInferenceCircuit.diagnostics(),
       person: personInferenceCircuit.diagnostics(),
       fastFace: fastFaceInferenceCircuit.diagnostics(),
       fastPerson: fastPersonInferenceCircuit.diagnostics(),
+      eyes: eyeInferenceCircuit.diagnostics(),
     },
+    groupFaceTilePasses,
     personRefinements: {
       total: _personRefinementCount,
       reasons: Object.fromEntries(personRefinementReasons),
@@ -3272,7 +3664,13 @@ async function _analyzeFacesInner(
     // actively upgrade/downgrade boxes instead of silently reusing the other
     // detector route.
     const shouldRunPerson = resumePlan.personDetection || !seedFastPersonRouteMatches;
-    const shouldRunFaceDetector = resumePlan.faceDetection || !seedFastRouteMatches;
+    // A detect-only screen read the ~320px grid thumbnail, which misses the
+    // small faces of a group. Once the full frame is decoded anyway, detect on
+    // it instead of carrying the thumbnail's boxes into subject evidence.
+    const seedIsThumbnailScreen = profile !== 'detect' && !!seedUpright &&
+      seedUpright.features?.eyeDetail !== true;
+    const shouldRunFaceDetector = resumePlan.faceDetection || !seedFastRouteMatches ||
+      seedIsThumbnailScreen;
     const needsAnalysisSurface = profile !== 'detect';
     const sportsSafeguards = sportsMode || requestedFeatures.poseAnalysis;
     const nanoDetActive = fastDetectorBundle !== null;
@@ -3296,6 +3694,13 @@ async function _analyzeFacesInner(
       ));
     decodeMs = Date.now() - decodeStart;
     await yieldToEventLoop();
+
+    // Every face reads the same decoded frame; copy it out of Skia only once.
+    let sharedSurfaceBitmap: Buffer | null = null;
+    const surfaceBitmap = (): Buffer => {
+      sharedSurfaceBitmap ??= (img!.toBitmap?.() ?? img!.getBitmap()) as unknown as Buffer;
+      return sharedSurfaceBitmap;
+    };
 
     let boxes: FaceBox[] = seedUpright?.boxes ? [...seedUpright.boxes] : [];
     let faceLandmarks: Array<FaceLandmarks | null> = seedUpright?.faceLandmarks
@@ -3370,6 +3775,18 @@ async function _analyzeFacesInner(
           return mergeFastFacesWithLegacy(fast, await runLegacyFace());
         }
         fastFaceCompleted = true;
+        if (img) {
+          const { width, height } = img.getSize();
+          if (shouldTileFaceDetection(fast.boxes, width, height)) {
+            groupFaceTilePasses++;
+            return await runYuNetTiles(fastDetectorBundle, fast, surfaceBitmap(), width, height)
+              .catch((error) => {
+                log.warn('[face-engine] closer group-face pass failed:',
+                  error instanceof Error ? error.message : String(error));
+                return fast;
+              });
+          }
+        }
         return fast;
       } catch (error) {
         if (error instanceof FaceInferenceCircuitError) {
@@ -3493,6 +3910,17 @@ async function _analyzeFacesInner(
       const eyeDetail = await annotateEyeDetail(img!, boxes);
       boxes = eyeDetail.boxes;
       eyeDetailComplete = eyeDetail.complete;
+      if (boxes.length > 0) {
+        boxes = await annotateEyeState({
+          imagePath,
+          orientation,
+          boxes,
+          landmarks: faceLandmarks,
+          surface: { ...img!.getSize(), bitmap: surfaceBitmap },
+          sourceWidth: prepared.sourceWidth,
+          sourceHeight: prepared.sourceHeight,
+        });
+      }
     }
     await yieldToEventLoop();
     detectMs = Date.now() - detectStart;
@@ -3547,7 +3975,7 @@ async function _analyzeFacesInner(
           const box = facesToEmbed[index];
           const boxIndex = boxes.indexOf(box);
           const landmarks = boxIndex >= 0 ? faceLandmarks[boxIndex] : null;
-          const embedding = await embedFace(imagePath, box, img!, landmarks).catch((error) => {
+          const embedding = await embedFace(imagePath, box, img!, landmarks, surfaceBitmap).catch((error) => {
             if (error instanceof FaceInferenceCircuitError) throw error;
             return null;
           });

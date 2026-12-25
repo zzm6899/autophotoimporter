@@ -3,6 +3,7 @@ import { availableParallelism } from 'node:os';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { app, utilityProcess } from 'electron';
+import { FACE_EYE_BYTES } from './eye-state';
 
 export type ImagePreprocessStage =
   | 'queued'
@@ -31,6 +32,10 @@ export interface ImagePreprocessRequest {
   includeNanoDetTensor?: boolean;
   includeYuNetTensor?: boolean;
   analysisMaxDimension?: number;
+  /** Upright normalised face landmarks whose eye patches should be sampled. */
+  eyeFaces?: Array<Array<{ x: number; y: number }>>;
+  /** Long side of the temporary decode used for `eyeFaces`. */
+  eyeDecodeDimension?: number;
   /** Test-only protocol command understood by worker fixtures. */
   testMode?: 'hang' | 'echo';
 }
@@ -71,6 +76,8 @@ export interface PreparedImagePayload {
     padLeft: number;
     padTop: number;
   };
+  /** Aligned 1:1 with eyeFaces; null marks a face that cannot be judged. */
+  eyePatches?: Array<Uint8Array | null>;
   sourceWidth: number;
   sourceHeight: number;
 }
@@ -696,8 +703,24 @@ function normalizePreparedPayload(
     throw new Error('worker omitted the requested YuNet tensor');
   }
 
+  let eyePatches: PreparedImagePayload['eyePatches'];
+  if (request.eyeFaces) {
+    if (!Array.isArray(payload.eyePatches) || payload.eyePatches.length !== request.eyeFaces.length) {
+      throw new Error('worker omitted the requested eye patches');
+    }
+    eyePatches = payload.eyePatches.map((patch) => {
+      if (patch === null) return null;
+      const data = patch instanceof Uint8Array ? patch : new Uint8Array(patch);
+      if (data.length !== FACE_EYE_BYTES) {
+        throw new Error('eye patch byte length is invalid');
+      }
+      return data;
+    });
+  }
+
   return {
     ...payload,
+    eyePatches,
     sourceWidth,
     sourceHeight,
     detectorCHW,

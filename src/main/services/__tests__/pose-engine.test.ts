@@ -60,6 +60,13 @@ describe('MoveNet session creation', () => {
     });
   });
 
+  it('stays on CPU when GPU acceleration is turned off', async () => {
+    const create = vi.fn().mockResolvedValue({ run: vi.fn(), release: vi.fn() });
+    await createPoseInferenceSession({ create }, 'movenet_thunder.onnx', 'win32', false);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(create.mock.calls[0][1]).toMatchObject({ executionProviders: ['cpu'] });
+  });
+
   it('falls back to CPU when DirectML session creation is unavailable', async () => {
     const nativeSession = { run: vi.fn(), release: vi.fn() };
     const create = vi.fn()

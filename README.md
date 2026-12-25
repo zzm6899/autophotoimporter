@@ -72,7 +72,8 @@ Keptra shows files that are read-only at the filesystem level at the top of the 
 Keptra runs face, person, eye-detail and similarity analysis locally through ONNX Runtime. The execution provider depends on the platform and model.
 
 - **Windows:** the face detector and face embedder benchmark DirectML against CPU at startup and keep DirectML only when it is stable and measurably faster. Person detection remains on CPU.
-- **macOS and Linux:** the current build uses CPU inference. CoreML and CUDA are not shipped execution providers yet.
+- **macOS (Apple Silicon):** CoreML is tried per model and used only when it matches CPU output and is measurably faster; otherwise inference stays on CPU.
+- **Intel Macs and Linux:** CPU inference.
 - When a model or provider fails, Keptra reports an error for that file and lets you retry. It does not cache the failure as a valid "no subject found" result.
 
 Open **Settings → Workflow → Performance → Diagnose GPU** to see the provider, model-load time, warm inference timing and fallback reason on your machine. RAW preview size, storage, subject count and hardware all affect those timings. Keptra doesn't publish per-photo timings it hasn't verified.

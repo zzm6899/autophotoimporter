@@ -408,6 +408,11 @@ function mergeFaceBoxEvidence(existing: FaceBox[], incoming: FaceBox[]): FaceBox
       ...candidate,
       eyeScore: candidate.eyeScore ?? previous?.eyeScore,
       eyeSharpness: candidate.eyeSharpness ?? previous?.eyeSharpness,
+      // State and confidence describe one inference; never mix two passes.
+      ...(candidate.eyeState === undefined && previous?.eyeState !== undefined ? {
+        eyeState: previous.eyeState,
+        eyeOpenConfidence: previous.eyeOpenConfidence,
+      } : {}),
     };
   });
 }
