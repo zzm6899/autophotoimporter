@@ -23,9 +23,10 @@ export function useCardImage(
     const check = () => {
       if (started) return;
       window.clearTimeout(timer);
-      const url = cardImageUrl(thumbnailSrc, el.clientWidth * (window.devicePixelRatio || 1));
-      if (!url) return;
       timer = window.setTimeout(() => {
+        const thumbnailWidth = el.querySelector('img')?.naturalWidth || 320;
+        const url = cardImageUrl(thumbnailSrc, el.clientWidth * (window.devicePixelRatio || 1), thumbnailWidth);
+        if (!url) return;
         started = true;
         const image = new Image();
         image.src = url;
