@@ -40,8 +40,26 @@ describe('closed eyes', () => {
     const files = burst([portrait('/closed.jpg', 'closed'), portrait('/open.jpg', 'open')]);
     const proposal = buildAutoCullProposal(files);
     expect(proposal.keep).toEqual(['/open.jpg']);
-    expect(proposal.reject).toEqual(['/closed.jpg']);
-    expect(proposal.reasons['/closed.jpg']).toContain('eyes closed');
+    // The classifier misreads some smiles and narrow eyes, so it never rejects alone.
+    expect(proposal.reject).toEqual([]);
+    expect(autoCullGroup(files).reasons['/closed.jpg']).toEqual(['eyes closed']);
+  });
+
+  it.each(['balanced', 'aggressive'] as const)('needs a second, independent defect to reject a blink (%s)', (confidence) => {
+    for (const mode of ['general', 'cosplay', 'hyrox-endurance'] as const) {
+      configureReviewProfile(mode);
+      const open = portrait('/open.jpg', 'open');
+      expect(autoCullGroup(burst([portrait('/closed.jpg', 'closed'), open]), { confidence }).reject).toEqual([]);
+    }
+    configureReviewProfile('general');
+    const blurred = portrait('/closed.jpg', 'closed', { focus: 150, sharpnessScore: 200, blurRisk: 'high' });
+    expect(autoCullGroup(burst([blurred, portrait('/open.jpg', 'open')]), { confidence }).reject).toEqual(['/closed.jpg']);
+  });
+
+  it('keeps the sharper finish-line frame in HYROX even when the eyes read closed', () => {
+    configureReviewProfile('hyrox-endurance');
+    const files = burst([portrait('/peak.jpg', 'closed'), portrait('/soft.jpg', 'open', { focus: 800 })]);
+    expect(rankBestShots(files)[0].path).toBe('/peak.jpg');
   });
 
   it('never proposes a lone closed-eye frame, or one whose alternatives are not better, as a reject', () => {
@@ -84,7 +102,8 @@ describe('shots that must not be culled against each other', () => {
     const single = buildAutoCullProposal(pair);
     expect(single.reject).toEqual([]);
 
-    const files = burst([...pair, portrait('/c/IMG_2.CR3', 'closed'), portrait('/c/IMG_2.JPG', 'closed')]);
+    const soft = { focus: 150, sharpnessScore: 200, blurRisk: 'high' } as const;
+    const files = burst([...pair, portrait('/c/IMG_2.CR3', 'closed', soft), portrait('/c/IMG_2.JPG', 'closed', soft)]);
     const proposal = buildAutoCullProposal(files);
     expect(proposal.keep.sort()).toEqual(['/c/IMG_1.CR3', '/c/IMG_1.JPG']);
     expect(proposal.reject.sort()).toEqual(['/c/IMG_2.CR3', '/c/IMG_2.JPG']);

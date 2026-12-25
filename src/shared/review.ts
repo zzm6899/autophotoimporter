@@ -1524,7 +1524,7 @@ export function assignSceneBuckets(files: MediaFile[], eventMode: EventMode = 'g
 
 /** How much closed eyes matter: decisive for posed people, minor for peak action. */
 function eyesClosedWeight(): number {
-  if (activeGenre() === 'sports') return 0.15;
+  if (activeGenre() === 'sports' || enduranceModeActive()) return 0.15;
   return activeEventMode === 'stage' ? 0.5 : 1;
 }
 
@@ -2189,8 +2189,14 @@ function autoCullGroupWithActiveProfile(
     if (isSofter(best, file)) fileReasons.push('softer subject');
     if ((best.reviewScore ?? 0) - (file.reviewScore ?? 0) >= 22) fileReasons.push('lower review score');
     for (const reason of genreComparisonReasons(best, file)) pushUnique(fileReasons, reason);
-    if (bestScore - fileScore >= scoreGapThreshold) fileReasons.push('lower best-shot score');
+    // Closed eyes already count as their own reason, so take them out of the
+    // score here. The classifier also misreads some smiles and narrow eyes:
+    // it can pick a better frame, but never rejects one without other evidence.
+    if (bestScore - fileScore - scores.get(file.path)!.closedEyesPenalty >= scoreGapThreshold) {
+      fileReasons.push('lower best-shot score');
+    }
     const enoughReasons = fileReasons.length >= requiredReasons &&
+      fileReasons.some((reason) => reason !== closedEyes) &&
       (confidence !== 'conservative' || bestScore - fileScore >= 60);
     const independentFaceOnlyFailure = file.blurRisk === 'high' ||
       isSofter(best, file) ||
@@ -2201,12 +2207,12 @@ function autoCullGroupWithActiveProfile(
     const uncertainEvidenceSafe = filePresence.confidence !== 'uncertain' || independentFaceOnlyFailure;
     if (uncertainEvidenceSafe && faceOnlySafe &&
       (enoughReasons ||
-        // One decisive, measured defect against a clean alternative is enough.
-        (confidence !== 'conservative' && betterEyes && eyesClosedWeight() === 1 &&
-          fileEyes.closed > fileEyes.open && bestScore - fileScore >= scoreGapThreshold * 0.75) ||
         (file.blurRisk === 'high' && bestScore - fileScore >= blurGapThreshold))) {
       reject.add(file.path);
       reasons[file.path] = fileReasons;
+    } else if (betterEyes) {
+      // Left for the photographer, with the note that made it lose.
+      reasons[file.path] = [closedEyes];
     }
   }
 
