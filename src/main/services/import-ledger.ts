@@ -44,6 +44,17 @@ function cloneResult(result: ImportResult): ImportResult {
   };
 }
 
+/** Field compare; ledger items are flat, and this runs over every row per checkpoint. */
+function sameLedgerItem(a: ImportLedgerItem, b: ImportLedgerItem): boolean {
+  for (const key in a) {
+    if (a[key as keyof ImportLedgerItem] !== b[key as keyof ImportLedgerItem]) return false;
+  }
+  for (const key in b) {
+    if (a[key as keyof ImportLedgerItem] !== b[key as keyof ImportLedgerItem]) return false;
+  }
+  return true;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -327,7 +338,7 @@ export class ImportLedgerWriter {
 
       const changedItems = ledger.items.filter((item) => {
         const previous = this.lastItemsBySource.get(item.sourcePath);
-        return !previous || JSON.stringify(previous) !== JSON.stringify(item);
+        return !previous || !sameLedgerItem(previous, item);
       });
       const entry: LedgerJournalEntry = {
         version: 1,

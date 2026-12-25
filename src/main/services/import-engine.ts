@@ -1,4 +1,4 @@
-import { copyFile, mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { constants, createReadStream, createWriteStream } from 'node:fs';
@@ -11,6 +11,7 @@ import { isDuplicate } from './duplicate-detector';
 import { stopsToSafeMultiplier, getEffectiveExposureStops, hasWhiteBalanceAdjustment, whiteBalanceMultipliers } from '../../shared/exposure';
 import { JobController } from './job-controller';
 import { getSharpModule, isSharpAvailable } from './sharp-loader';
+import { psQuote } from './powershell-quote';
 
 function execFileAsync(
   file: string,
@@ -39,6 +40,9 @@ const HEAVY_IMPORT_CONCURRENCY = 2;
 // converted imports can run wider without flooding the system with spawns.
 const SHARP_IMPORT_CONCURRENCY = 4;
 const SOURCE_MTIME_TOLERANCE_MS = 1;
+// At most this much finished work can still read "pending" after a crash; a
+// retry then recognises those files as duplicates instead of copying them.
+const LEDGER_CHECKPOINT_INTERVAL_MS = 250;
 
 type SourceSnapshot = {
   size: number;
@@ -255,20 +259,6 @@ function buildXmpSidecar(
   ].filter(Boolean).join('\n');
 }
 
-async function writeMetadataSidecar(
-  destFullPath: string,
-  metadata: BatchMetadata | undefined,
-  flags: MetadataExportFlags,
-  rating?: number,
-  pick?: 'selected' | 'rejected',
-  file?: MediaFile,
-): Promise<string | null> {
-  if (!hasMetadata(metadata, flags, rating, pick, file)) return null;
-  const sidecarPath = sidecarPathFor(destFullPath);
-  await writeFile(sidecarPath, buildXmpSidecar(metadata, flags, rating, pick, file), 'utf8');
-  return sidecarPath;
-}
-
 function watermarkGravity(position: WatermarkPosition): string {
   switch (position) {
     case 'bottom-left': return 'southwest';
@@ -354,12 +344,13 @@ async function copyFileWithSourceHash(
   srcPath: string,
   destPath: string,
   exclusive: boolean,
+  signal?: AbortSignal,
 ): Promise<string> {
   const hash = createHash('sha256');
   const src = createReadStream(srcPath);
   src.on('data', (chunk) => hash.update(chunk as Buffer));
   const dest = createWriteStream(destPath, { flags: exclusive ? 'wx' : 'w' });
-  await pipeline(src, dest);
+  await pipeline(src, dest, { signal });
   return hash.digest('hex');
 }
 
@@ -376,7 +367,47 @@ async function sha256File(filePath: string): Promise<string> {
 function tempOutputPath(destFullPath: string): string {
   const parsed = path.parse(destFullPath);
   const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  return path.join(parsed.dir, `${parsed.name}.keptra-${token}.tmp${parsed.ext}`);
+  // Dot-prefixed so a temp left by a power cut is never scanned or picked up by
+  // a Lightroom watched folder, and short so long camera names stay under the
+  // 255-character limit. The extension stays last: converters infer from it.
+  return path.join(parsed.dir, `.keptra-${token}.tmp${parsed.ext}`);
+}
+
+/**
+ * Flush a finished copy to the device and carry over the capture-side mtime.
+ *
+ * Without the flush, the fsynced recovery ledger can say "imported" (and the
+ * card can be auto-ejected or reformatted) while the photo itself still sits in
+ * the OS write cache. The mtime matters because duplicate detection compares it:
+ * streamed and Linux copies otherwise get "now" and re-import as "name (1)".
+ */
+async function sealCopiedFile(filePath: string, sourceMtimeMs?: number): Promise<void> {
+  // A camera-locked source is read-only and platform copies keep that bit, so
+  // opening for write can be refused; POSIX can still flush a read handle.
+  const handle = await open(filePath, 'r+').catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'EPERM' || error.code === 'EACCES') return open(filePath, 'r');
+    throw error;
+  });
+  try {
+    if (typeof sourceMtimeMs === 'number' && sourceMtimeMs > 0) {
+      // Best effort: some network shares refuse explicit timestamps.
+      const seconds = sourceMtimeMs / 1000;
+      await handle.utimes(seconds, seconds).catch(() => undefined);
+    }
+    await handle.sync().catch((error: NodeJS.ErrnoException) => {
+      // Not every network filesystem implements fsync; real I/O errors still fail.
+      if (!['EINVAL', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EPERM'].includes(error.code ?? '')) throw error;
+    });
+  } finally {
+    await handle.close();
+  }
+}
+
+/** Case- and Unicode-form-insensitive identity on the filesystems Keptra ships for. */
+function foldPath(resolved: string): string {
+  if (process.platform === 'win32') return resolved.toLowerCase();
+  if (process.platform === 'darwin') return resolved.normalize('NFC').toLowerCase();
+  return resolved;
 }
 
 async function removeFileIfExists(filePath: string | null): Promise<void> {
@@ -726,7 +757,7 @@ async function primaryDestinationExists(paths: ReturnType<typeof fullDestPaths>)
 function destinationReservationKey(fullPath?: string): string | undefined {
   if (!fullPath) return undefined;
   const resolved = path.resolve(fullPath);
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  return foldPath(resolved);
 }
 
 function tryReserveDestination(
@@ -759,18 +790,29 @@ async function findAvailableDestPaths(
   config: ImportConfig,
   startIndex: number,
   reservations?: DestinationReservations,
-): Promise<ReturnType<typeof fullDestPaths>> {
+  file?: MediaFile,
+): Promise<ReturnType<typeof fullDestPaths> & { duplicate?: boolean }> {
   for (let index = startIndex; index < 10000; index++) {
     const candidate = fullDestPathsFromRel(renameCandidateRelPath(startRelPath, index), config);
     if (candidate.error) return candidate;
     if (!tryReserveDestination(candidate, reservations)) continue;
     if (!await primaryDestinationExists(candidate)) return candidate;
     releaseDestination(candidate, reservations);
+    // Re-importing a card: this photo may already be here under the "(1)" name
+    // an earlier run gave it. Keep looking only if it is a different photo.
+    if (config.skipDuplicates && file?.sourceModifiedAtMs !== undefined && candidate.destRelPath
+      && await isDuplicate(config.destRoot, candidate.destRelPath, file.size, file.sourceModifiedAtMs)) {
+      return { ...candidate, duplicate: true };
+    }
   }
   return {
     ...fullDestPathsFromRel(startRelPath, config),
     error: 'Could not find an available destination name',
   };
+}
+
+function duplicateResolution(paths: ReturnType<typeof fullDestPaths>, policy: ImportConflictPolicy): ResolvedImportPaths {
+  return { ...paths, conflict: true, policy, skipped: true, reason: 'Duplicate at destination' };
 }
 
 async function resolveImportDestPaths(
@@ -788,16 +830,17 @@ async function resolveImportDestPaths(
     return { ...paths, conflict: false, policy };
   }
 
-  if (policy === 'skip') {
-    if (!reservedConflict) releaseDestination(paths, reservations);
+  // "Skip" is about files already at the destination. Two photos in this import
+  // that share a name (IMG_0001 in 100CANON and 101CANON) are both new, so the
+  // second is renamed below instead of being silently left on the card.
+  if (policy === 'skip' && !reservedConflict) {
+    releaseDestination(paths, reservations);
     return {
       ...paths,
       conflict: true,
       policy,
       skipped: true,
-      reason: reservedConflict
-        ? 'Destination path is already used by another file in this import'
-        : 'Destination file already exists',
+      reason: 'Destination file already exists',
     };
   }
 
@@ -808,13 +851,15 @@ async function resolveImportDestPaths(
   if (policy === 'conflicts-folder' && paths.destRelPath) {
     if (!reservedConflict) releaseDestination(paths, reservations);
     const conflictRelPath = path.join(cleanConflictFolderName(config), paths.destRelPath);
-    const resolved = await findAvailableDestPaths(conflictRelPath, config, 0, reservations);
+    const resolved = await findAvailableDestPaths(conflictRelPath, config, 0, reservations, file);
+    if (resolved.duplicate) return duplicateResolution(resolved, policy);
     return { ...resolved, conflict: true, policy, reason: 'Destination exists; will import to conflicts folder' };
   }
 
   if (paths.destRelPath) {
     if (!reservedConflict) releaseDestination(paths, reservations);
-    const resolved = await findAvailableDestPaths(paths.destRelPath, config, 1, reservations);
+    const resolved = await findAvailableDestPaths(paths.destRelPath, config, 1, reservations, file);
+    if (resolved.duplicate) return duplicateResolution(resolved, policy);
     return {
       ...resolved,
       conflict: true,
@@ -919,10 +964,6 @@ export async function planImportFiles(files: MediaFile[], config: ImportConfig):
   };
 }
 
-function psQuote(p: string): string {
-  return `'${p.replace(/'/g, "''")}'`;
-}
-
 async function convertWithSips(
   srcPath: string,
   destFullPath: string,
@@ -978,7 +1019,7 @@ async function convertWithPowerShell(
   const pointSize = watermarkPointSize(watermark?.scale);
   const gravity = watermarkGravity(watermarkPositionForOrientation(watermark, orientation));
   const margin = Math.max(12, Math.round(pointSize * 0.7));
-  const text = watermark?.text?.replace(/'/g, "''") ?? '';
+  const text = psQuote(watermark?.text ?? '');
   const watermarkImagePath = watermark?.imagePath ?? '';
   const watermarkScalePercent = watermarkImageScalePercent(watermark?.scale);
   const script = `
@@ -1043,8 +1084,8 @@ async function convertWithPowerShell(
           'center' { $format.Alignment = [System.Drawing.StringAlignment]::Center; $format.LineAlignment = [System.Drawing.StringAlignment]::Center; $x = $bmp.Width / 2; $y = $bmp.Height / 2 }
           default { $format.Alignment = [System.Drawing.StringAlignment]::Far; $format.LineAlignment = [System.Drawing.StringAlignment]::Far; $x = $bmp.Width - ${margin}; $y = $bmp.Height - ${margin} }
         }
-        $g.DrawString('${text}', $font, $shadowBrush, [float]($x + 2), [float]($y + 2), $format)
-        $g.DrawString('${text}', $font, $textBrush, [float]$x, [float]$y, $format)
+        $g.DrawString(${text}, $font, $shadowBrush, [float]($x + 2), [float]($y + 2), $format)
+        $g.DrawString(${text}, $font, $textBrush, [float]$x, [float]$y, $format)
         $textBrush.Dispose()
         $shadowBrush.Dispose()
         $font.Dispose()
@@ -1427,6 +1468,8 @@ export async function importFiles(
   const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
   const { saveFormat, jpegQuality } = config;
   const createdDirs = new Set<string>();
+  const sidecarWrites = new Map<string, Promise<boolean>>();
+  let sidecarsKept = 0;
   const destinationReservations: DestinationReservations = new Set();
   let processedCount = 0;
   let existingBackupEncountered = false;
@@ -1482,7 +1525,9 @@ export async function importFiles(
     });
   }
 
-  let pendingLedgerCheckpoint: ImportResult | null = null;
+  let ledgerDirty = false;
+  let ledgerFlushRequested = false;
+  let wakeLedgerDrain: (() => void) | null = null;
   let ledgerCheckpointDrain: Promise<void> | null = null;
   let lastLedgerCheckpointError: unknown = null;
 
@@ -1515,16 +1560,21 @@ export async function importFiles(
 
   function queueLedgerCheckpoint(): void {
     if (!onLedgerCheckpoint) return;
-    // Replacing the pending snapshot coalesces bursts from concurrent workers.
-    // The active writer still completes in order, while the next write always
-    // contains every state transition seen so far.
-    pendingLedgerCheckpoint = currentLedgerCheckpoint();
+    // Snapshotting the whole ledger is O(files), so take one per write rather
+    // than one per photo; a 20k-file card otherwise clones 400M rows. The write
+    // still contains every state transition recorded before it starts.
+    ledgerDirty = true;
     if (ledgerCheckpointDrain) return;
     ledgerCheckpointDrain = (async () => {
-      while (pendingLedgerCheckpoint) {
-        const checkpoint = pendingLedgerCheckpoint;
-        pendingLedgerCheckpoint = null;
-        await persistLedgerCheckpoint(checkpoint);
+      while (ledgerDirty) {
+        ledgerDirty = false;
+        await persistLedgerCheckpoint(currentLedgerCheckpoint());
+        if (ledgerFlushRequested) continue;
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, LEDGER_CHECKPOINT_INTERVAL_MS);
+          wakeLedgerDrain = () => { clearTimeout(timer); resolve(); };
+        });
+        wakeLedgerDrain = null;
       }
     })().finally(() => {
       ledgerCheckpointDrain = null;
@@ -1532,7 +1582,9 @@ export async function importFiles(
   }
 
   async function flushLedgerCheckpoints(): Promise<void> {
-    while (ledgerCheckpointDrain || pendingLedgerCheckpoint) {
+    ledgerFlushRequested = true;
+    while (ledgerCheckpointDrain || ledgerDirty) {
+      wakeLedgerDrain?.();
       if (!ledgerCheckpointDrain) queueLedgerCheckpoint();
       await ledgerCheckpointDrain;
     }
@@ -1570,6 +1622,58 @@ export async function importFiles(
     const relative = path.relative(path.resolve(root), path.resolve(target));
     if (relative.startsWith('..') || path.isAbsolute(relative)) {
       throw new Error('Destination path escapes the selected folder');
+    }
+  }
+
+  /**
+   * Write an XMP sidecar, leaving alone one this import did not create: it may
+   * hold Lightroom develop edits from an earlier import of the RAW half of a
+   * RAW+JPEG pair, which shares the same sidecar name.
+   */
+  async function writeOwnedSidecar(sidecarPath: string, xml: string | null): Promise<boolean> {
+    if (!xml) return false;
+    const key = foldPath(path.resolve(sidecarPath));
+    const earlier = sidecarWrites.get(key);
+    const write = (async (): Promise<boolean> => {
+      // RAW and JPEG workers target the same sidecar; never interleave them.
+      const owned = await earlier?.catch(() => false);
+      if (!owned && conflictPolicyFor(config) !== 'overwrite' && await destinationExists(sidecarPath)) {
+        sidecarsKept++;
+        return false;
+      }
+      await writeFile(sidecarPath, xml, 'utf8');
+      return true;
+    })();
+    sidecarWrites.set(key, write);
+    return write;
+  }
+
+  /** Same temp + flush + rename as the primary, so a full or unplugged backup drive never keeps a partial file. */
+  async function copyToBackup(from: string, to: string, sourceMtimeMs?: number): Promise<void> {
+    const overwrite = conflictPolicyFor(config) === 'overwrite';
+    if (!overwrite && await destinationExists(to)) {
+      throw Object.assign(new Error('Backup already exists'), { code: 'EEXIST' });
+    }
+    const tempPath = tempOutputPath(to);
+    try {
+      await copyFile(from, tempPath, constants.COPYFILE_EXCL);
+      await sealCopiedFile(tempPath, sourceMtimeMs);
+      await rename(tempPath, to);
+    } catch (error) {
+      await removeFileIfExists(tempPath);
+      throw error;
+    }
+  }
+
+  async function sameContent(a: string, b: string): Promise<boolean> {
+    try {
+      const [first, second] = await Promise.all([stat(a), stat(b)]);
+      if (first.size !== second.size) return false;
+      const [firstHash, secondHash] = await Promise.all([sha256File(a), sha256File(b)]);
+      return firstHash === secondHash;
+    } catch (error) {
+      // Vanished between checks: the size verification that follows reports it.
+      return (error as NodeJS.ErrnoException).code === 'ENOENT';
     }
   }
 
@@ -1619,10 +1723,28 @@ export async function importFiles(
     }
 
     if (config.skipDuplicates) {
-      const dup = plannedPaths.destRelPath
+      // A name already claimed in this run belongs to another source photo. Two
+      // synced bodies can produce the same name, size, and second.
+      const claimed = destinationReservations.has(destinationReservationKey(plannedPaths.destFullPath) ?? '');
+      const dup = plannedPaths.destRelPath && !claimed
         ? await isDuplicate(config.destRoot, plannedPaths.destRelPath, file.size, file.sourceModifiedAtMs)
         : false;
       if (dup) {
+        // A retry after a failed mirror finds a good primary; without this the
+        // photo is "skipped" and never reaches the backup drive.
+        if (plannedPaths.backupFullPath && plannedPaths.destFullPath && !config.dryRun) {
+          try {
+            if (!await destinationExists(plannedPaths.backupFullPath)) {
+              await ensureDir(path.dirname(plannedPaths.backupFullPath));
+              await copyToBackup(plannedPaths.destFullPath, plannedPaths.backupFullPath, file.sourceModifiedAtMs);
+            }
+          } catch (backupErr) {
+            const message = backupErr instanceof Error ? backupErr.message : 'Backup copy failed';
+            errors.push({ file: `${file.name} (backup)`, error: message });
+            recordLedgerItem(file, { ...ledgerBase, status: 'failed', error: message });
+            return;
+          }
+        }
         skipped++;
         recordLedgerItem(file, { ...ledgerBase, status: 'skipped', error: 'Duplicate at destination' });
         return;
@@ -1668,6 +1790,8 @@ export async function importFiles(
 
     let primaryTempPath: string | null = null;
     let sourceHashFromCopy: string | null = null;
+    let primaryVerified = false;
+    let primaryCommitted = false;
     try {
       await ensureDir(path.dirname(destFullPath));
       primaryTempPath = sourceBeforeCopy ? tempOutputPath(destFullPath) : null;
@@ -1681,6 +1805,7 @@ export async function importFiles(
             file.path,
             primaryWritePath,
             primaryTempPath ? true : copyMode !== undefined,
+            signal,
           );
         } else {
           await copyFile(file.path, primaryWritePath, primaryTempPath ? constants.COPYFILE_EXCL : copyMode);
@@ -1742,15 +1867,30 @@ export async function importFiles(
       }
 
       if (primaryTempPath) {
+        // Verify before the rename, so a corrupt copy never takes the final name
+        // (or replaces a good file under the overwrite policy).
+        if (config.verifyChecksums && saveFormat === 'original') {
+          if (sourceHashFromCopy !== await sha256File(primaryTempPath)) {
+            throw new Error('Primary copy checksum mismatch');
+          }
+          primaryVerified = true;
+        }
+        await sealCopiedFile(primaryTempPath, saveFormat === 'original' ? file.sourceModifiedAtMs : undefined);
         if (conflictPolicyFor(config) !== 'overwrite' && await destinationExists(destFullPath)) {
           throw Object.assign(new Error('Destination already exists'), { code: 'EEXIST' });
         }
         await rename(primaryTempPath, destFullPath);
         primaryTempPath = null;
       }
+      primaryCommitted = true;
 
       const flags = resolveFlags(config.metadataExportFlags);
-      const primarySidecarPath = await writeMetadataSidecar(destFullPath, config.metadata, flags, file.rating, file.pick, file);
+      const sidecarXml = hasMetadata(config.metadata, flags, file.rating, file.pick, file)
+        ? buildXmpSidecar(config.metadata, flags, file.rating, file.pick, file)
+        : null;
+      const primarySidecarPath = sidecarXml && await writeOwnedSidecar(sidecarPathFor(destFullPath), sidecarXml)
+        ? sidecarPathFor(destFullPath)
+        : null;
       const postCopyErrors: ImportError[] = [];
       const recordPostCopyError = (suffix: string, error: string) => {
         const issue = { file: `${file.name} (${suffix})`, error };
@@ -1767,9 +1907,9 @@ export async function importFiles(
           await ensureDir(path.dirname(backupFullPath));
           // Always copy from the (possibly converted) primary destination so
           // the backup is identical to what was written there.
-          await copyFile(destFullPath, backupFullPath, copyMode);
+          await copyToBackup(destFullPath, backupFullPath, saveFormat === 'original' ? file.sourceModifiedAtMs : undefined);
           if (primarySidecarPath) {
-            await copyFile(primarySidecarPath, sidecarPathFor(backupFullPath), copyMode);
+            await writeOwnedSidecar(sidecarPathFor(backupFullPath), sidecarXml);
           }
         } catch (mirrorErr: unknown) {
           const e = mirrorErr as NodeJS.ErrnoException;
@@ -1777,6 +1917,9 @@ export async function importFiles(
             // The primary may be repaired even when an earlier backup is present.
             // That path alone is not evidence of a completed second copy in this run.
             existingBackupEncountered = true;
+            if (!await sameContent(destFullPath, backupFullPath)) {
+              recordPostCopyError('backup', 'A different file already uses this name in the backup folder; this photo was not backed up');
+            }
           } else {
             recordPostCopyError('backup', e.message || 'Backup copy failed');
           }
@@ -1796,7 +1939,7 @@ export async function importFiles(
             localPath: primarySidecarPath,
             remoteRelPath: path.posix.join(path.posix.dirname(finalRelPath.replace(/\\/g, '/')), sidecarName),
             fileName: `${file.name}.xmp`,
-            size: Buffer.byteLength(buildXmpSidecar(config.metadata, resolveFlags(config.metadataExportFlags), file.rating, file.pick, file)),
+            size: Buffer.byteLength(sidecarXml ?? ''),
           });
         }
       }
@@ -1817,10 +1960,8 @@ export async function importFiles(
           }
         }
         if (config.verifyChecksums && saveFormat === 'original') {
-          const [srcHash, destHash] = await Promise.all([
-            sourceHashFromCopy ?? sha256File(file.path),
-            sha256File(destFullPath),
-          ]);
+          const srcHash = sourceHashFromCopy ?? await sha256File(file.path);
+          const destHash = primaryVerified ? srcHash : await sha256File(destFullPath);
           if (srcHash !== destHash) {
             recordPostCopyError('checksum', 'Primary copy checksum mismatch');
           } else {
@@ -1846,10 +1987,20 @@ export async function importFiles(
         error: postCopyErrors.map((issue) => issue.error).join('; ') || undefined,
       });
     } catch (err: unknown) {
-      await removeFileIfExists(primaryTempPath);
       const error = err as NodeJS.ErrnoException;
+      if (primaryTempPath) {
+        await removeFileIfExists(primaryTempPath);
+      } else if (!sourceBeforeCopy && !primaryCommitted && copyMode !== undefined && error.code !== 'EEXIST') {
+        // Direct (unsnapshotted) copy: COPYFILE_EXCL proves this run created it.
+        await removeFileIfExists(destFullPath);
+      }
 
-      if (error.code === 'ENOSPC') {
+      if (signal.aborted && error.name === 'AbortError') {
+        recordLedgerItem(file, { ...resolvedLedgerBase, status: 'pending', error: 'Import cancelled' });
+        return;
+      }
+
+      if (error.code === 'ENOSPC' || error.code === 'EDQUOT') {
         const message = 'Disk full';
         errors.push({ file: file.name, error: message });
         recordLedgerItem(file, { ...resolvedLedgerBase, status: 'failed', error: message });
@@ -1980,6 +2131,12 @@ export async function importFiles(
     errors.push({
       file: 'watermark',
       error: `Skipped watermarking on ${watermarkMissing} file(s). Install ImageMagick ('magick' or 'convert' on PATH) to enable this on macOS/Linux.`,
+    });
+  }
+  if (sidecarsKept > 0) {
+    errors.push({
+      file: 'metadata-sidecar',
+      error: `Kept ${sidecarsKept} existing XMP sidecar(s) instead of replacing them. Photos were copied; their Keptra metadata was not written.`,
     });
   }
   if (straightenMissing > 0) {
