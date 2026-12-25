@@ -6,6 +6,7 @@ import {
   shouldAutoOpenTutorial,
   TUTORIAL_STORAGE_KEY,
 } from './onboarding/onboardingFlow';
+import { MOD_LABEL } from '../utils/cullingKeys';
 
 type TutorialStep = {
   title: string;
@@ -32,7 +33,7 @@ const steps: TutorialStep[] = [
   },
   {
     title: 'Review without hunting',
-    body: 'Use the main review toolbar for Review, Queue Keepers, Import, and Best. Everything else is in More or Ctrl/Cmd+K.',
+    body: `Use the main review toolbar for Review, Queue Keepers, Import, and Best. Everything else is in More or ${MOD_LABEL}+K.`,
     targetClass: 'left-[244px] top-[116px] h-9 w-[540px]',
     panelClass: 'left-[320px] top-[170px]',
     arrowClass: 'left-12 top-[-9px] border-x-8 border-b-8 border-x-transparent border-b-surface',
@@ -46,7 +47,7 @@ const steps: TutorialStep[] = [
   },
   {
     title: 'Use the palette',
-    body: 'Press Ctrl/Cmd+K to run view switches, filters, AI controls, bulk actions, settings, help, and diagnostics from one place.',
+    body: `Press ${MOD_LABEL}+K to run view switches, filters, AI controls, bulk actions, settings, help, and diagnostics from one place.`,
     targetClass: 'right-4 top-1 h-8 w-[150px]',
     panelClass: 'right-[190px] top-12',
     arrowClass: 'right-[-9px] top-8 border-y-8 border-l-8 border-y-transparent border-l-surface',

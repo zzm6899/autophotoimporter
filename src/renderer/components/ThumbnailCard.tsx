@@ -1,4 +1,5 @@
 import { memo, useRef, useEffect, useState } from 'react';
+import { EyeOff } from 'lucide-react';
 import type { MediaFile } from '../../shared/types';
 import { orientationTransform } from '../utils/orientation';
 import { formatFileSize, formatExposure } from '../utils/formatters';
@@ -78,6 +79,19 @@ function mediaPersonCount(file: MediaFile): number {
   return file.personBoxes?.length ?? file.personCount ?? 0;
 }
 
+/**
+ * Prominent faces the eye classifier confidently calls closed. Small background
+ * faces and coin-toss verdicts never flag a photo.
+ */
+export function closedEyeFaces(boxes: MediaFile['faceBoxes']): { closed: number; people: number } {
+  if (!boxes || boxes.length === 0) return { closed: 0, people: 0 };
+  const largest = boxes.reduce((best, box) => Math.max(best, box.width * box.height), 0);
+  const people = boxes.filter((box) => box.width * box.height >= largest * 0.2);
+  const closed = people.filter((box) => box.eyeState === 'closed' &&
+    (typeof box.eyeOpenConfidence !== 'number' || box.eyeOpenConfidence <= 0.35));
+  return { closed: closed.length, people: people.length };
+}
+
 function groupPhotoBadge(file: MediaFile): { label: string; className: string; title: string } | null {
   if (file.type !== 'photo') return null;
   const faces = mediaFaceCount(file);
@@ -123,6 +137,7 @@ function ThumbnailCardInner({
   const faceCount = mediaFaceCount(file);
   const personCount = mediaPersonCount(file);
   const groupBadge = groupPhotoBadge(file);
+  const eyes = closedEyeFaces(file.faceBoxes);
   const showFaceGroupButton = !!file.faceGroupId && (focused || selected);
   const whiteBalanceMarked = !!file.whiteBalanceAdjustment || !!whiteBalancePreview;
   const exposureMarked = !!file.normalizeToAnchor || Math.abs(file.exposureAdjustmentStops ?? 0) >= 0.01 || whiteBalanceMarked;
@@ -159,6 +174,7 @@ function ThumbnailCardInner({
         isRejected ? 'opacity-50' : ''
       } ${file.duplicate && !file.pick ? 'opacity-40' : ''}`}
       role="button"
+      data-photo-card={file.path}
       tabIndex={0}
       aria-label={`Select ${file.name}`}
       aria-pressed={selected}
@@ -266,11 +282,22 @@ function ThumbnailCardInner({
             </div>
           )}
 
-          {(((file.reviewScore ?? 0) >= 70 && isBurstBest) || file.blurRisk === 'high' || file.visualGroupId || faceCount || personCount || groupBadge || showFaceGroupButton) && (
+          {(((file.reviewScore ?? 0) >= 70 && isBurstBest) || file.blurRisk === 'high' || file.blurRisk === 'medium' || file.visualGroupId || faceCount || personCount || groupBadge || showFaceGroupButton) && (
             <div className="absolute left-1.5 bottom-1.5 flex gap-0.5 z-20">
               {!!faceCount && (
                 <span className="bg-emerald-600/90 text-[9px] text-white px-1 py-0.5 rounded font-medium" title={`${faceCount} ${file.faceDetection === 'estimated' ? 'estimated ' : ''}face(s) detected`}>
                   {file.faceDetection === 'estimated' ? 'FACE?' : 'FACE'}
+                </span>
+              )}
+              {eyes.closed > 0 && (
+                <span
+                  className="inline-flex items-center gap-0.5 rounded bg-black/70 px-1 py-0.5 text-[9px] font-medium text-amber-300"
+                  title={eyes.people === 1 ? 'Eyes look closed' : `${eyes.closed} of ${eyes.people} people look like they have closed eyes`}
+                  role="img"
+                  aria-label={eyes.people === 1 ? 'Eyes look closed' : `${eyes.closed} of ${eyes.people} people with closed eyes`}
+                >
+                  <EyeOff size={11} strokeWidth={2.25} aria-hidden="true" />
+                  {eyes.people > 1 && eyes.closed}
                 </span>
               )}
               {!!personCount && (
@@ -314,9 +341,9 @@ function ThumbnailCardInner({
             </div>
           )}
 
-          {file.rating && file.rating > 0 && (
+          {(file.rating ?? 0) > 0 && (
             <div className="absolute bottom-1.5 right-1.5 flex gap-px bg-black/60 rounded px-1 py-0.5 z-20">
-              {Array.from({ length: Math.min(file.rating, 5) }).map((_, i) => (
+              {Array.from({ length: Math.min(file.rating ?? 0, 5) }).map((_, i) => (
                 <svg key={i} className="w-2 h-2 text-yellow-400" viewBox="0 0 20 20" fill="currentColor">
                   <path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.07 3.292a1 1 0 00.95.69h3.462c.969 0 1.371 1.24.588 1.81l-2.8 2.034a1 1 0 00-.364 1.118l1.07 3.292c.3.921-.755 1.688-1.54 1.118l-2.8-2.034a1 1 0 00-1.175 0l-2.8 2.034c-.784.57-1.838-.197-1.539-1.118l1.07-3.292a1 1 0 00-.364-1.118L2.98 8.72c-.783-.57-.38-1.81.588-1.81h3.461a1 1 0 00.951-.69l1.07-3.292z" />
                 </svg>
@@ -383,8 +410,9 @@ function ThumbnailCardInner({
 
       {!compact && (
         <div className="mt-1 flex items-center justify-between px-0.5">
-          <span className="text-[10px] text-text-secondary font-mono truncate">{file.name}</span>
-          <span className="text-[9px] text-text-muted font-mono shrink-0 ml-1">
+          <span className="min-w-0 truncate font-mono text-[10px] text-text-secondary" title={file.name}>{file.name}</span>
+          {/* Frame numbers identify the shot, so exposure details give way first. */}
+          <span className="ml-1 min-w-0 shrink-[999] truncate font-mono text-[9px] text-text-muted">
             {formatExposure(file) || formatFileSize(file.size)}
           </span>
         </div>

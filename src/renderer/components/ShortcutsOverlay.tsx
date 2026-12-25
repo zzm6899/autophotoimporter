@@ -1,24 +1,27 @@
 import { useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import { useAppState } from '../context/ImportContext';
+import { isMacPlatform, MOD_LABEL } from '../utils/cullingKeys';
 
 interface ShortcutsOverlayProps {
   onClose: () => void;
 }
 
 const fixedShortcuts = [
-  ['Ctrl/Cmd+K', 'Open command palette for views, imports, AI review, bulk actions, settings, and diagnostics'],
+  [`${MOD_LABEL}+K`, 'Open command palette for views, imports, AI review, bulk actions, settings, and diagnostics'],
   ['Enter', 'Open focused photo in detail view'],
-  ['Ctrl+A', 'Select all visible results'],
+  [`${MOD_LABEL}+A`, 'Select all visible results'],
   ['Shift+◀▶', 'Previous / next burst'],
-  ['Ctrl+Shift+◀▶', 'Previous / next batch page (panel open)'],
+  [`${MOD_LABEL}+Shift+◀▶`, 'Previous / next batch page (panel open)'],
   ['Shift+A', 'Select all photos in focused burst/group'],
   ['Shift+B', 'Best of focused burst'],
   ['A', 'Normalize selection to focused anchor'],
+  [isMacPlatform ? 'Option+A' : 'Alt+A', 'Normalize selection to its median exposure'],
   ['[ / ] / \\', 'Manual exposure down, up, reset'],
-  ['Ctrl+C / V', 'Copy/paste exposure recipe'],
+  [`${MOD_LABEL}+C / V`, 'Copy/paste exposure recipe'],
   ['Space', 'Hold original in detail preview'],
-  ['Ctrl+Wheel', 'Zoom compare view together'],
+  [`${MOD_LABEL}+Wheel`, 'Zoom compare view together'],
+  [`${MOD_LABEL}+Z`, 'Undo the last pick, rating, label, or exposure edit'],
   ['Esc', 'Back / deselect'],
 ];
 

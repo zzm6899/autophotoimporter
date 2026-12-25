@@ -1,4 +1,5 @@
-import { createContext, useContext, useReducer, useRef, useMemo, useCallback, useEffect, useLayoutEffect, useState, type Dispatch, type ReactNode } from 'react';
+import { createContext, useContext, useReducer, useRef, useMemo, useCallback, useEffect, useLayoutEffect, useState, startTransition, type Dispatch, type ReactNode } from 'react';
+import { flushSync } from 'react-dom';
 import type { Volume, MediaFile, ImportProgress, ImportResult, SaveFormat, SourceKind, FtpConfig, FtpSyncSettings, FtpSyncStatus, RatingFilter, SelectionSet, LicenseValidation, WatermarkPosition, WatermarkMode, KeybindMap, MetadataExportFlags, ViewOverlayPreferences, EventMode, CullConfidence, KeeperQuota, SourceProfile, ImportConflictPolicy, AppSession, ExperienceMode, ScanDiagnostics } from '../../shared/types';
 import { FOLDER_PRESETS, DEFAULT_KEYBINDS, DEFAULT_METADATA_EXPORT, DEFAULT_VIEW_OVERLAY_PREFERENCES } from '../../shared/types';
 import { groupBursts } from '../../shared/burst';
@@ -208,6 +209,7 @@ export type Action =
   | { type: 'TOGGLE_RIGHT_PANEL' }
   | { type: 'RESET_FILES' }
   | { type: 'SET_RATING'; filePath: string; rating: number }
+  | { type: 'SET_RATING_BATCH'; filePaths: string[]; rating: number }
   | { type: 'SET_SOURCE_KIND'; kind: SourceKind }
   | { type: 'SET_FTP_CONFIG'; config: Partial<FtpConfig> }
   | { type: 'SET_FTP_STATUS'; status: 'idle' | 'probing' | 'mirroring' | 'error'; message?: string | null }
@@ -354,6 +356,7 @@ function trackSessionFileChanges(action: Action): void {
       return;
     case 'SET_PICK_BATCH':
     case 'SET_COLOR_LABEL_BATCH':
+    case 'SET_RATING_BATCH':
     case 'SET_WHITE_BALANCE_ADJUSTMENT':
     case 'SET_NORMALIZE_TO_ANCHOR':
     case 'SET_EXPOSURE_ADJUSTMENT':
@@ -567,6 +570,49 @@ function withIndexedFileHistoryUpdate<U>(
 ): State {
   const result = applyIndexedCatalogueMapUpdates(state.files, updates, update);
   return result.files === state.files ? state : withFileHistory(state, result.files);
+}
+
+/** Every field a history-producing action can change on a photo. */
+const USER_EDIT_FIELDS = [
+  'pick',
+  'rating',
+  'colorLabel',
+  'reviewApproved',
+  'normalizeToAnchor',
+  'exposureAdjustmentStops',
+  'whiteBalanceAdjustment',
+] as const satisfies readonly (keyof MediaFile)[];
+
+/**
+ * Revert only the photographer's decisions to an earlier snapshot. Thumbnails,
+ * duplicate flags, AI evidence and newly scanned rows arrive between an edit
+ * and its undo, so restoring the snapshot array itself would throw them away.
+ */
+function restoreUserEdits(current: MediaFile[], snapshot: MediaFile[]): MediaFile[] {
+  const snapshotIndex = getCataloguePathIndex(snapshot);
+  let next: MediaFile[] | undefined;
+  for (let index = 0; index < current.length; index++) {
+    const file = current[index];
+    let earlier: MediaFile | undefined = snapshot[index];
+    if (earlier === file) continue;
+    if (earlier?.path !== file.path) {
+      const earlierIndex = snapshotIndex.get(file.path);
+      earlier = earlierIndex === undefined ? undefined : snapshot[earlierIndex];
+    }
+    if (!earlier || earlier === file) continue;
+    const previous = earlier;
+    if (USER_EDIT_FIELDS.every((field) => previous[field] === file[field])) continue;
+    const restored: MediaFile = { ...file };
+    for (const field of USER_EDIT_FIELDS) {
+      if (previous[field] === undefined) delete restored[field];
+      else Object.assign(restored, { [field]: previous[field] });
+    }
+    next ??= current.slice();
+    next[index] = restored;
+  }
+  if (!next) return current;
+  inheritCataloguePathIndex(current, next);
+  return next;
 }
 
 function constantPathUpdates<U>(paths: readonly string[], value: U): Map<string, U> {
@@ -827,13 +873,14 @@ export function reducer(state: State, action: Action): State {
     case 'SELECT_SOURCE':
       // Clear exposure anchor — its path belongs to the old source and would
       // resolve to `undefined` in `files.find()` once the new scan lands.
-      return { ...state, selectedSource: action.path, activeScanId: null, scanDiagnostics: null, files: [], phase: 'idle', exposureAnchorPath: null, queuedPaths: [], selectedPaths: [], focusedPath: null };
+      return { ...state, selectedSource: action.path, activeScanId: null, scanDiagnostics: null, files: [], fileHistory: [], phase: 'idle', exposureAnchorPath: null, queuedPaths: [], selectedPaths: [], focusedPath: null };
     case 'SCAN_START':
       return {
         ...state,
         activeScanId: action.scanId ?? null,
         scanDiagnostics: createEmptyScanDiagnostics(action.scanId, action.sourcePath ?? state.selectedSource ?? undefined),
         files: [],
+        fileHistory: [],
         phase: 'scanning',
         scanError: null,
         focusedIndex: -1,
@@ -1071,11 +1118,17 @@ export function reducer(state: State, action: Action): State {
     case 'TOGGLE_RIGHT_PANEL':
       return { ...state, showRightPanel: !state.showRightPanel };
     case 'RESET_FILES':
-      return { ...state, files: [], phase: 'idle', focusedIndex: -1, focusedPath: null, queuedPaths: [], selectedPaths: [] };
+      return { ...state, files: [], fileHistory: [], phase: 'idle', focusedIndex: -1, focusedPath: null, queuedPaths: [], selectedPaths: [] };
     case 'SET_RATING':
       return withIndexedFileHistoryUpdate(
         state,
         new Map([[action.filePath, action.rating]]),
+        (file, rating) => file.rating === rating ? file : { ...file, rating },
+      );
+    case 'SET_RATING_BATCH':
+      return withIndexedFileHistoryUpdate(
+        state,
+        constantPathUpdates(action.filePaths, action.rating),
         (file, rating) => file.rating === rating ? file : { ...file, rating },
       );
     case 'SET_SOURCE_KIND':
@@ -1530,13 +1583,17 @@ export function reducer(state: State, action: Action): State {
             }),
       );
     }
-    case 'UNDO_FILE_EDIT':
+    case 'UNDO_FILE_EDIT': {
       if (state.fileHistory.length === 0) return state;
-      return {
-        ...state,
-        files: state.fileHistory[0],
-        fileHistory: state.fileHistory.slice(1),
-      };
+      // Skip history entries that no longer differ (e.g. a bulk action that
+      // matched nothing) so one undo keystroke always reverts something.
+      for (let depth = 0; depth < state.fileHistory.length; depth++) {
+        const files = restoreUserEdits(state.files, state.fileHistory[depth]);
+        if (files === state.files) continue;
+        return { ...state, files, fileHistory: state.fileHistory.slice(depth + 1) };
+      }
+      return { ...state, fileHistory: [] };
+    }
     case 'NORMALIZE_SELECTION_TO_MEDIAN': {
       // Find files in the selection that actually have an EV — the median is
       // only meaningful over computed values. Ties break toward the lower
@@ -1719,6 +1776,7 @@ export function reducer(state: State, action: Action): State {
         scanDiagnostics: null,
         destination: action.session.destRoot,
         files: restoredFiles,
+        fileHistory: [],
         selectedPaths,
         queuedPaths,
         filter,
@@ -1757,6 +1815,10 @@ const ReviewScoresContext = createContext<Map<string, ReviewPatch>>(new Map());
 const PendingCommittedReviewContext = createContext<Map<string, ReviewPatch>>(new Map());
 const ReviewScoresVersionContext = createContext<number>(0);
 const MergedFilesContext = createContext<MediaFile[]>(initialState.files);
+const SettledFilesContext = createContext<MediaFile[]>(initialState.files);
+/** Panel totals wait for this much input silence, but never longer than the max. */
+const SETTLED_FILES_IDLE_MS = 120;
+const SETTLED_FILES_MAX_WAIT_MS = 500;
 const mergedReviewFileCache = new WeakMap<MediaFile, WeakMap<ReviewPatch, MediaFile>>();
 
 export function mergeReviewPatch(file: MediaFile, patch: ReviewPatch): MediaFile {
@@ -1839,6 +1901,54 @@ export function stagePendingReviewGroupPatches(
   }
 }
 
+/**
+ * Trailing copy of the catalogue for totals, menus and side panels. Counting
+ * 20k rows in five panels before a pick can paint is what makes held-key
+ * culling feel sticky, so those consumers catch up once the keys go quiet.
+ * A press of the mouse, Enter or Space first brings them fully up to date, so
+ * a button never acts on, or shows, a count that misses the latest decision.
+ */
+function useSettledSnapshot(files: MediaFile[]): MediaFile[] {
+  const [settled, setSettled] = useState(files);
+  const latestRef = useRef(files);
+  const settledRef = useRef(settled);
+  const staleSinceRef = useRef<number | null>(null);
+  latestRef.current = files;
+  settledRef.current = settled;
+
+  useEffect(() => {
+    if (settled === files) {
+      staleSinceRef.current = null;
+      return;
+    }
+    const now = performance.now();
+    staleSinceRef.current ??= now;
+    const remaining = SETTLED_FILES_MAX_WAIT_MS - (now - staleSinceRef.current);
+    const timer = setTimeout(
+      () => startTransition(() => setSettled(files)),
+      Math.max(0, Math.min(SETTLED_FILES_IDLE_MS, remaining)),
+    );
+    return () => clearTimeout(timer);
+  }, [files, settled]);
+
+  useEffect(() => {
+    const catchUp = (event: Event) => {
+      if (event instanceof KeyboardEvent && event.key !== 'Enter' && event.key !== ' ') return;
+      if (settledRef.current === latestRef.current) return;
+      flushSync(() => setSettled(latestRef.current));
+    };
+    window.addEventListener('pointerdown', catchUp, true);
+    window.addEventListener('keydown', catchUp, true);
+    return () => {
+      window.removeEventListener('pointerdown', catchUp, true);
+      window.removeEventListener('keydown', catchUp, true);
+    };
+  }, []);
+
+  // A different set of rows (new source, scan batch) is never served stale.
+  return settled.length === files.length ? settled : files;
+}
+
 export function ImportProvider({ children }: { children: ReactNode }) {
   const [state, rawDispatch] = useReducer(reducer, initialState);
 
@@ -1910,6 +2020,8 @@ export function ImportProvider({ children }: { children: ReactNode }) {
     if (merged !== state.files) inheritCataloguePathIndex(state.files, merged);
     return merged;
   }, [state.files, reviewVersion]);
+
+  const settledFiles = useSettledSnapshot(mergedFiles);
 
   // Intercept SET_REVIEW_SCORES before it hits the reducer.
   const dispatch = useCallback<Dispatch<Action>>((action) => {
@@ -2062,7 +2174,9 @@ export function ImportProvider({ children }: { children: ReactNode }) {
           <PendingCommittedReviewContext.Provider value={pendingCommittedReviewRef.current}>
             <ReviewScoresVersionContext.Provider value={reviewVersion}>
               <MergedFilesContext.Provider value={mergedFiles}>
-                {children}
+                <SettledFilesContext.Provider value={settledFiles}>
+                  {children}
+                </SettledFilesContext.Provider>
               </MergedFilesContext.Provider>
             </ReviewScoresVersionContext.Provider>
           </PendingCommittedReviewContext.Provider>
@@ -2104,4 +2218,13 @@ export function usePendingCommittedReviewOverlay(): Map<string, ReviewPatch> {
  */
 export function useMergedFiles(): MediaFile[] {
   return useContext(MergedFilesContext);
+}
+
+/**
+ * The same snapshot as useMergedFiles(), delivered once input goes quiet. Use
+ * it for counts, menus and summaries; anything that resolves the focused photo
+ * or decides what to mark must read useMergedFiles().
+ */
+export function useSettledFiles(): MediaFile[] {
+  return useContext(SettledFilesContext);
 }
