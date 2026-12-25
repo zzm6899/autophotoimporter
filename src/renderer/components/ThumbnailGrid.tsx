@@ -16,7 +16,7 @@ import { ShortcutsOverlay } from './ShortcutsOverlay';
 import { BestOfSelectionPanel, rankBestOfSelection } from './BestOfSelectionPanel';
 import { REVIEW_COMMAND_EVENT } from './CommandPalette';
 import { ActionButton, ToolbarGroup } from './ui';
-import { applyCanvasSafeCrossOrigin, getCachedPreview, getPreviewCacheStats, setBackgroundPreviewPaused, warmPreviews } from '../utils/previewCache';
+import { applyCanvasSafeCrossOrigin, getCachedPreview, getPreviewCacheStats, prefetchPreviews, setBackgroundPreviewPaused, warmPreviews } from '../utils/previewCache';
 import { controlOwnsKey, isAltChord, isForeignChord, isMacPlatform, isModalOpen, isRemappedAwayKey, isRepeatableCullKey, matchesKeybind, MOD_LABEL } from '../utils/cullingKeys';
 import { getCataloguePathIndex } from '../utils/catalogueDelta';
 import { getSourceFolderLabel, isPathInsideSourceRoot } from '../utils/sourcePath';
@@ -5257,31 +5257,18 @@ export function ThumbnailGrid() {
   // Preload adjacent photos so SingleView navigation feels instant.
   // Fire-and-forget: generatePreview deduplicates in-flight requests.
   // Uses setTimeout to defer requests so they don't block the current render.
+  // Mostly ahead in the direction of travel, plus one behind for a quick look back.
+  const prefetchFromRef = useRef({ index: -1, step: 1 });
   useEffect(() => {
-    if (viewMode !== 'single' && viewMode !== 'split') return;
-    if (focusedIndex < 0 || sortedFiles.length === 0) return;
-    const focusedFile = sortedFiles[focusedIndex];
-    const isRawFocused = !!focusedFile && /\.(nef|nrw|cr2|cr3|arw|raf|rw2|orf|dng|pef|srw)$/i.test(focusedFile.name || focusedFile.extension);
-    const neighbors = isRawFocused
-      ? [focusedIndex + 1]
-      : [
-          focusedIndex + 1, focusedIndex + 2, focusedIndex + 3,
-          focusedIndex - 1,
-        ];
-    const id = setTimeout(() => {
-      const immediate: string[] = [];
-      const background: string[] = [];
-      for (const i of neighbors) {
-        if (i < 0 || i >= sortedFiles.length) continue;
-        const candidate = sortedFiles[i];
-        const isRawCandidate = /\.(nef|nrw|cr2|cr3|arw|raf|rw2|orf|dng|pef|srw)$/i.test(candidate.name || candidate.extension);
-        if (i === focusedIndex + 1) immediate.push(candidate.path);
-        else if (!isRawFocused && !isRawCandidate) background.push(candidate.path);
-      }
-      warmPreviews(immediate, 'normal', isRawFocused ? 1 : 2);
-      if (!isRawFocused) warmPreviews(background, 'low', 3);
-    }, isRawFocused ? 180 : 50);
-    return () => clearTimeout(id);
+    if (focusedIndex < 0) return;
+    const from = prefetchFromRef.current;
+    if (from.index >= 0 && focusedIndex !== from.index) from.step = focusedIndex > from.index ? 1 : -1;
+    from.index = focusedIndex;
+    if ((viewMode !== 'single' && viewMode !== 'split') || sortedFiles.length === 0) return;
+    prefetchPreviews([1, 2, -1, 3, 4]
+      .map((offset) => sortedFiles[focusedIndex + offset * from.step])
+      .filter((file) => file?.type === 'photo')
+      .map((file) => file.path));
   }, [focusedIndex, viewMode, sortedFiles]);
 
   useEffect(() => {
