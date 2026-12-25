@@ -2,7 +2,9 @@ import { useState, useEffect, useRef, useCallback, useMemo, type ReactNode } fro
 import type { MediaFile } from '../../shared/types';
 import { formatFileSize, formatExposure } from '../utils/formatters';
 import { getCachedPreview } from '../utils/previewCache';
-import { bestShotScore, explainBestShotSelection, rankBestShots, scoreGapConfidence } from '../../shared/review';
+import { isSportsEventMode } from '../../shared/types';
+import { explainBestShotSelection, getReviewProfile, rankBestShots, scoreGapConfidence, scoreGroupShots } from '../../shared/review';
+import { describeClosedEyes, summarizeEyeState } from '../../shared/eye-state';
 import { orientationSwapsAxes, orientationTransform } from '../utils/orientation';
 
 interface BestOfSelectionPanelProps {
@@ -153,6 +155,7 @@ function explain(file: MediaFile): string {
     file.rating ? `${file.rating} star` : '',
     file.faceCount ? `${file.faceCount} face${file.faceCount === 1 ? '' : 's'}` : '',
     file.personCount ? `${file.personCount} person${file.personCount === 1 ? '' : 's'}` : '',
+    describeClosedEyes(summarizeEyeState(file)) ?? '',
     file.faceGroupId ? `face group ${file.faceGroupSize ?? 0}` : '',
     typeof file.subjectSharpnessScore === 'number' ? `subject ${file.subjectSharpnessScore}` : '',
     typeof file.reviewScore === 'number' ? `score ${file.reviewScore}` : '',
@@ -167,8 +170,16 @@ function explain(file: MediaFile): string {
   return [...new Set(parts)].join(', ') || 'ranked by file metadata';
 }
 
-function rankScore(file: MediaFile): number {
-  return bestShotScore(file);
+/** Eye state when it was measured, otherwise how much eye detail can be seen. */
+function faceBoxLook(box: NonNullable<MediaFile['faceBoxes']>[number]): { className: string; title: string } {
+  if (box.eyeState === 'closed') return { className: 'border-2 border-red-400/90', title: 'Eyes look closed' };
+  const detail = (box.eyeScore ?? 0) >= 2 ? 'Both eye regions have usable detail'
+    : box.eyeScore === 1 ? 'One eye region has usable detail'
+      : 'Face detected; eye detail is unclear';
+  return {
+    className: (box.eyeScore ?? 0) >= 2 ? 'border-2 border-emerald-400/90' : 'border border-yellow-400/70',
+    title: box.eyeState === 'open' ? `Eyes open. ${detail}` : detail,
+  };
 }
 
 export function rankBestOfSelection(files: MediaFile[]): MediaFile[] {
@@ -225,6 +236,14 @@ export function summarizeBestOfReadiness(
     };
   }
   const confidence = scoreGapConfidence(scoreGap);
+  const closedEyes = describeClosedEyes(summarizeEyeState(best));
+  if (closedEyes && confidence === 'high' && !isSportsEventMode(getReviewProfile())) {
+    return {
+      label: 'Review #2',
+      tone: 'review',
+      detail: `Top pick is ${scoreGap} points ahead of #2, but has ${closedEyes}.`,
+    };
+  }
   if (confidence === 'high') {
     return {
       label: 'Safe to accept',
@@ -424,20 +443,18 @@ function LetterboxedFaceBoxes({
         />
       ))}
       {boxes.map((box, i) => {
-        const eyeScore = box.eyeScore ?? 0;
+        const look = faceBoxLook(box);
         return (
           <div
             key={i}
-            className={`absolute shadow-[0_0_0_1px_rgba(0,0,0,0.5)] rounded-sm ${
-              eyeScore >= 2 ? 'border-2 border-emerald-400/90' : 'border border-yellow-400/70'
-            }`}
+            className={`absolute shadow-[0_0_0_1px_rgba(0,0,0,0.5)] rounded-sm ${look.className}`}
             style={{
               left: `${((box.x * rW + offX) / cSize.w) * 100}%`,
               top: `${((box.y * rH + offY) / cSize.h) * 100}%`,
               width: `${(box.width * rW / cSize.w) * 100}%`,
               height: `${(box.height * rH / cSize.h) * 100}%`,
             }}
-            title={eyeScore >= 2 ? 'Both eye regions have usable detail' : eyeScore === 1 ? 'One eye region has usable detail' : 'Face detected; eye detail is unclear'}
+            title={look.title}
           />
         );
       })}
@@ -632,7 +649,7 @@ function ImageLightbox({
                   <div
                     key={i}
                     className={`absolute shadow-[0_0_0_1px_rgba(0,0,0,0.5)] rounded-sm ${
-                      (box.eyeScore ?? 0) >= 2 ? 'border-2 border-emerald-400/90' : 'border border-yellow-400/70'
+                      faceBoxLook(box).className
                     }`}
                     style={{
                       left: `${box.x * 100}%`,
@@ -640,7 +657,7 @@ function ImageLightbox({
                       width: `${box.width * 100}%`,
                       height: `${box.height * 100}%`,
                     }}
-                    title={(box.eyeScore ?? 0) >= 2 ? 'Both eye regions have usable detail' : 'Face detected; eye detail is unclear'}
+                    title={faceBoxLook(box).title}
                   />
                 ))}
               </div>
@@ -764,8 +781,9 @@ export function BestOfSelectionPanel({
   const second = actionableRanked[1];
   const prevBatchDisabled = !canPrevBatch || !onPrevBatch;
   const nextBatchDisabled = !canNextBatch || !onNextBatch;
-  const bestScore = best ? Math.round(rankScore(best)) : 0;
-  const scoreGap = best && second ? Math.round(rankScore(best) - rankScore(second)) : bestScore;
+  const groupScores = useMemo(() => scoreGroupShots(files), [files]);
+  const bestScore = best ? groupScores.get(best.path) ?? 0 : 0;
+  const scoreGap = best && second ? bestScore - (groupScores.get(second.path) ?? 0) : bestScore;
   const confidence = scoreGapConfidence(scoreGap);
   const readiness = best ? summarizeBestOfReadiness(files, best, second, scoreGap) : null;
   const acceptNextDisabled = nextBatchDisabled || readiness?.tone !== 'safe';

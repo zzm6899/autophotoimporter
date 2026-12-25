@@ -1,4 +1,5 @@
 import type { MediaFile } from '../../shared/types';
+import { describeClosedEyes, summarizeEyeState } from '../../shared/eye-state';
 import { bestShotScore, faceQuality, faceSignalConfidence, humanMomentQuality } from '../../shared/review';
 
 export function buildAiReasons(file: MediaFile, limit = 6): string[] {
@@ -17,9 +18,11 @@ export function buildAiReasons(file: MediaFile, limit = 6): string[] {
     if (confidence >= 78) reasons.add(`face confidence ${confidence}%`);
     else if (confidence > 0 && confidence < 55) reasons.add(`verify face boxes ${confidence}%`);
     if (file.faceEmbedding || (file.faceEmbeddings?.length ?? 0) > 0) reasons.add('face match ready');
+    const closedEyes = describeClosedEyes(summarizeEyeState(file));
+    if (closedEyes) reasons.add(closedEyes);
     if (bestEye >= 2) reasons.add('strong eye detail');
     else if (bestEye === 1) reasons.add('one eye region unclear');
-    if (humanMomentQuality(file) >= 75) reasons.add('strong expression moment');
+    if (humanMomentQuality(file) >= 75) reasons.add('clear face and eye detail');
     if (faceQuality(file) < 45) reasons.add('weak face detail');
   }
   if (personCount > 0) reasons.add(`${personCount} person${personCount === 1 ? '' : 's'} detected`);
