@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+## 1.5.21
+
+### Added
+- Closed-eye detection. Faces with clearly closed eyes get a badge, and bursts prefer the frame with more eyes open. It stays silent when unsure, so it misses many blinks rather than flagging open eyes.
+- CoreML face and person detection on Apple Silicon, used only when it matches the CPU result and is faster.
+- Viewer zoom loads the photo's full resolution and shows how close you are to actual pixels.
+
+### Improved
+- Previews are kept ready in the direction you're moving, so photos sharpen sooner. HiDPI screens get larger previews and grid images.
+- AI runs off the main thread, so culling stays responsive while photos are analysed.
+- More small faces are found in group photos, at the cost of a longer analysis per photo. Existing photos are analysed once more after updating.
+- Auto-cull compares sharpness and exposure within each burst, ignores distant strangers, keeps exposure brackets, and treats RAW+JPEG as one shot. It suggests more rejects than before; nothing is applied until you confirm.
+- Picking, rating and undo are faster in large sessions. Holding P or X now marks one photo, not a run.
+- Windows no longer starts PowerShell every few seconds to look for drives.
+
+### Fixed
+- The previous photo no longer flashes under the next photo's name, and untagged Adobe RGB previews show the right colours.
+- Copies keep their capture time and are flushed to disk before they're reported as imported. Full or unplugged backup drives no longer leave partial files.
+- Existing Lightroom .xmp files are never overwritten.
+- Photos from different card folders that share a name are all imported under the Skip policy.
+- Undo reverts only your own changes, filters keep your place, and Best Of, Compare and Pick Best keep RAW+JPEG pairs together.
+- Shortcuts such as Ctrl+P and Cmd+X no longer mark photos, and Option+A works on Mac.
+
 ## 1.5.20
 
 ### Fixed
