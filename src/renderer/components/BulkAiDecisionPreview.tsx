@@ -51,7 +51,7 @@ function DecisionThumbnail({ file }: { file: MediaFile }) {
             <span key={`person-${index}`} aria-hidden="true" className="absolute border border-dashed border-sky-300/80" style={{ left: `${box.x * 100}%`, top: `${box.y * 100}%`, width: `${box.width * 100}%`, height: `${box.height * 100}%` }} />
           ))}
           {(file.faceBoxes ?? []).map((box, index) => (
-            <span key={`face-${index}`} aria-hidden="true" className="absolute border border-yellow-300/90" style={{ left: `${box.x * 100}%`, top: `${box.y * 100}%`, width: `${box.width * 100}%`, height: `${box.height * 100}%` }} />
+            <span key={`face-${index}`} aria-hidden="true" className={`absolute border ${box.eyeState === 'closed' ? 'border-red-400/90' : 'border-yellow-300/90'}`} style={{ left: `${box.x * 100}%`, top: `${box.y * 100}%`, width: `${box.width * 100}%`, height: `${box.height * 100}%` }} />
           ))}
         </div>
       ) : (

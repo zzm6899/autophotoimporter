@@ -550,6 +550,7 @@ export function analyzeScenePixels(
     return 255;
   };
   const p05 = histogramPercentile(0.05);
+  const p50 = histogramPercentile(0.5);
   const p95 = histogramPercentile(0.95);
   const highlightClipping = highlights / Math.max(1, pixels);
   const shadowClipping = shadows / Math.max(1, pixels);
@@ -606,6 +607,7 @@ export function analyzeScenePixels(
     highlightClipping,
     shadowClipping,
     dynamicRange,
+    medianLuma: p50,
     compositionBalance,
     lineStrength,
     horizonTiltDeg,

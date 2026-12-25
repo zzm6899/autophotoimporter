@@ -67,6 +67,8 @@ export interface SceneAnalysis {
   highlightClipping?: number;
   shadowClipping?: number;
   dynamicRange?: number;
+  /** Median luma (0..255) of the analysed preview; compared within a burst only. */
+  medianLuma?: number;
   horizonTiltDeg?: number;
   verticalTiltDeg?: number;
   compositionBalance?: number;
