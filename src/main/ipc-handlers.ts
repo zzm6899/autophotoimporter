@@ -21,6 +21,7 @@ import { generatePreview, generatePreviewPayload, getFullResolutionPayload, getP
 import { checkForUpdate, fetchUpdateHistory, readLastKnownGoodUpdateMetadata } from './services/update-checker';
 import { probeFtp, mirrorFtp, readFtpMirrorSelection } from './services/ftp-source';
 import { activateLicenseInput, checkHostedLicenseStatus, validateLicenseKey } from './services/license';
+import { shutdownOrtRuntime } from './services/ort-runtime';
 import { analyzeFaces, cancelActiveFacePreprocessing, disposeFaceEngine, faceModelsAvailable, serializeEmbedding, isGpuAvailable, getActualExecutionProvider, getFaceFeatureOptions, getFaceProviderDiagnostics, getProductionFastDetectorRuntimeStatus, configureGpuAcceleration, configureGpuDevice, configureCpuOptimization, configureFaceFeatureOptions, configureFaceThroughput, clearImageDecodeCache, diagnoseFaceEngine, runFaceGpuStressTest, isNanoDetSportsFallbackActive } from './services/face-engine';
 import type { ExifOrientation, FaceAnalysisProfile } from './services/face-engine';
 import { PRODUCTION_FAST_DETECTOR_FINGERPRINT } from './services/detector-model-manifest';
@@ -729,6 +730,7 @@ async function closePersistentServices(): Promise<void> {
   closeTasks.push(disposeFaceEngine());
   closeTasks.push(drainFileScannerBackground());
   await Promise.allSettled(closeTasks);
+  await shutdownOrtRuntime();
   catalogService = null;
   sessionStoreService = null;
 }

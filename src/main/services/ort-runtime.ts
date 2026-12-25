@@ -69,25 +69,38 @@ async function handle(message) {
     const feed = message.feeds[name];
     feeds[name] = new ort.Tensor(feed.type, feed.data, feed.dims);
   }
+  const startedAt = performance.now();
   const results = await session.run(feeds);
+  const nativeMs = performance.now() - startedAt;
   const outputs = {};
   for (const name of Object.keys(results)) {
     const output = results[name];
     outputs[name] = { type: output.type, data: output.data, dims: [...output.dims] };
   }
-  return outputs;
+  return { outputs, nativeMs };
 }
-parentPort.on('message', async (message) => {
+async function serve(message) {
+  if (message.op === 'shutdown') {
+    for (const session of sessions.values()) await Promise.resolve(session.release()).catch(() => undefined);
+    sessions.clear();
+    parentPort.close();
+    return;
+  }
   try {
     parentPort.postMessage({ id: message.id, value: await handle(message) });
   } catch (error) {
     parentPort.postMessage({ id: message.id, error: String((error && error.message) || error) });
   }
-});
+}
+let tail = Promise.resolve();
+parentPort.on('message', (message) => { tail = tail.then(() => serve(message)); });
 parentPort.postMessage({ ready: true });
 `;
 
-interface PendingCall {
+interface WorkerCall {
+  id: number;
+  op: 'create' | 'run' | 'release';
+  payload: Record<string, unknown>;
   resolve(value: any): void;
   reject(error: Error): void;
   startedAt: number;
@@ -96,13 +109,44 @@ interface PendingCall {
 const WORKER_STARTUP_TIMEOUT_MS = 15_000;
 /** Longer than any engine deadline or accelerator compile we are willing to wait for. */
 const WORKER_STALL_MS = 45_000;
+/** Threads still finishing a native call while their replacement already runs. */
+const MAX_RETIRING_WORKERS = 2;
 
-/** One generation of the inference thread and the sessions that live in it. */
+const retiring = new Set<OrtWorker>();
+const nativeRunTimes = new WeakMap<object, number>();
+let activeWorker: OrtWorker | null = null;
+let shuttingDown = false;
+
+/** Time inside the native call, without waiting behind other models' work. */
+export function nativeRunMs(result: object): number | undefined {
+  return nativeRunTimes.get(result);
+}
+
+/**
+ * Extra time a deadline should allow because the single inference thread is
+ * still making progress on some call. Zero when idle, stuck, or in-process, so
+ * a hung native call still trips its caller.
+ */
+export function inferenceGraceMs(timeoutMs: number, createLimitMs = WORKER_STALL_MS): number {
+  return activeWorker?.graceMs(timeoutMs, createLimitMs) ?? 0;
+}
+
+/**
+ * One generation of the inference thread and the sessions that live in it.
+ *
+ * The thread is never terminated: tearing it down inside a native call aborts
+ * the whole process. Calls are sent one at a time, so retiring it drops queued
+ * work at once and lets the thread leave after the call it is in.
+ */
 class OrtWorker {
   readonly ready: Promise<void>;
+  readonly exited: Promise<void>;
   dead = false;
+  /** Retired by a reset, so whoever is still loading on it should give up. */
+  superseded = false;
   private readonly worker: Worker;
-  private readonly pending = new Map<number, PendingCall>();
+  private readonly queue: WorkerCall[] = [];
+  private active: WorkerCall | null = null;
   private readonly sessions = new Set<number>();
   private nextId = 1;
 
@@ -112,10 +156,14 @@ class OrtWorker {
     });
     // Never keep the application alive for an idle inference thread.
     this.worker.unref();
+    this.exited = new Promise<void>((resolve) => this.worker.once('exit', () => {
+      retiring.delete(this);
+      resolve();
+    }));
     this.ready = new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
         reject(new Error('inference worker did not start'));
-        this.abandon('inference worker did not start');
+        this.retire('inference worker did not start');
       }, WORKER_STARTUP_TIMEOUT_MS);
       this.worker.on('message', (message) => {
         if (message.ready) {
@@ -123,16 +171,17 @@ class OrtWorker {
           resolve();
           return;
         }
-        const call = this.pending.get(message.id);
-        if (!call) return;
-        this.pending.delete(message.id);
+        const call = this.active;
+        if (!call || call.id !== message.id) return;
+        this.active = null;
         if (message.error !== undefined) call.reject(new Error(message.error));
         else call.resolve(message.value);
+        this.pump();
       });
       const fail = (error: Error) => {
         clearTimeout(timer);
         reject(error);
-        this.abandon(error.message);
+        this.retire(error.message);
       };
       this.worker.on('error', fail);
       this.worker.on('exit', (code) => fail(new Error(`inference worker exited with code ${code}`)));
@@ -140,19 +189,29 @@ class OrtWorker {
     this.ready.catch(() => undefined);
   }
 
-  /** ORT handles one native call at a time, so an old call means a stuck driver. */
+  /** A call this old means a stuck driver; queued calls are not on the clock. */
   stalled(now = Date.now()): boolean {
-    for (const call of this.pending.values()) return now - call.startedAt > WORKER_STALL_MS;
-    return false;
+    return !!this.active && now - this.active.startedAt > WORKER_STALL_MS;
   }
 
-  abandon(reason: string): void {
+  graceMs(timeoutMs: number, createLimitMs: number, now = Date.now()): number {
+    if (!this.active) return 0;
+    const limit = this.active.op === 'create' ? createLimitMs : timeoutMs;
+    return Math.max(0, limit - (now - this.active.startedAt));
+  }
+
+  retire(reason: string): void {
     if (this.dead) return;
     this.dead = true;
-    for (const call of this.pending.values()) call.reject(new Error(reason));
-    this.pending.clear();
+    if (activeWorker === this) activeWorker = null;
+    const calls = [...(this.active ? [this.active] : []), ...this.queue.splice(0)];
+    this.active = null;
     this.sessions.clear();
-    void this.worker.terminate().catch(() => undefined);
+    retiring.add(this);
+    void this.exited.then(() => retiring.delete(this));
+    // Handled after the current native call, which cannot be interrupted.
+    this.worker.postMessage({ op: 'shutdown' });
+    for (const call of calls) call.reject(new Error(reason));
   }
 
   async createSession(modelPath: string, options: Record<string, unknown>): Promise<OrtSessionLike> {
@@ -173,7 +232,10 @@ class OrtWorker {
         for (const [name, value] of Object.entries(feeds as Record<string, OrtTensorLike>)) {
           plain[name] = { type: value.type, data: value.data, dims: value.dims };
         }
-        return this.call('run', { session, feeds: plain });
+        return this.call('run', { session, feeds: plain }).then(({ outputs, nativeMs }) => {
+          nativeRunTimes.set(outputs, nativeMs);
+          return outputs;
+        });
       },
       release: async () => {
         if (this.dead || !this.sessions.delete(session)) return;
@@ -186,23 +248,32 @@ class OrtWorker {
     };
   }
 
-  private call(op: string, payload: Record<string, unknown>): Promise<any> {
+  private call(op: WorkerCall['op'], payload: Record<string, unknown>): Promise<any> {
     if (this.dead) return Promise.reject(new Error('inference worker is not running'));
     return new Promise((resolve, reject) => {
-      const id = this.nextId++;
-      this.pending.set(id, { resolve, reject, startedAt: Date.now() });
-      try {
-        this.worker.postMessage({ id, op, ...payload });
-      } catch (error) {
-        this.pending.delete(id);
-        reject(error instanceof Error ? error : new Error(String(error)));
-      }
+      this.queue.push({ id: this.nextId++, op, payload, resolve, reject, startedAt: 0 });
+      this.pump();
     });
+  }
+
+  private pump(): void {
+    while (!this.dead && !this.active) {
+      const call = this.queue.shift();
+      if (!call) return;
+      call.startedAt = Date.now();
+      this.active = call;
+      try {
+        this.worker.postMessage({ id: call.id, op: call.op, ...call.payload });
+      } catch (error) {
+        this.active = null;
+        call.reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    }
   }
 
   /** With every session released, end the thread so quit has no native state left. */
   private stopWhenIdle(): void {
-    if (this.sessions.size === 0 && this.pending.size === 0) this.abandon('inference worker stopped');
+    if (this.sessions.size === 0 && !this.active && this.queue.length === 0) this.retire('inference worker stopped');
   }
 }
 
@@ -216,16 +287,20 @@ export function createWorkerOrt(
   loadInProcess: () => OrtModule,
   onFallback: (reason: string) => void = () => undefined,
 ): OrtModule {
-  let current: OrtWorker | null = null;
   let unavailable = false;
   return {
     Tensor: WorkerTensor,
     InferenceSession: {
       async create(modelPath, options) {
         if (!unavailable) {
-          if (current?.stalled()) current.abandon('inference worker stopped responding');
-          if (!current || current.dead) current = new OrtWorker(modulePath);
-          const worker = current;
+          if (shuttingDown) throw new Error('inference is shutting down');
+          if (activeWorker?.stalled()) activeWorker.retire('inference worker stopped responding');
+          if (!activeWorker && retiring.size >= MAX_RETIRING_WORKERS) {
+            // Rapid resets must not stack up model loads; a hung one cannot block forever.
+            await settledWithin(Promise.race([...retiring].map((worker) => worker.exited)), WORKER_STARTUP_TIMEOUT_MS);
+            if (shuttingDown) throw new Error('inference is shutting down');
+          }
+          const worker = activeWorker ??= new OrtWorker(modulePath);
           let started = false;
           try {
             await worker.ready;
@@ -237,6 +312,7 @@ export function createWorkerOrt(
           if (started) {
             // The last session of this generation can retire the thread while a
             // caller waits for readiness; join its replacement instead.
+            if (worker.superseded) throw new Error('inference session load was superseded');
             if (worker.dead) return this.create(modelPath, options);
             return worker.createSession(modelPath, options);
           }
@@ -255,6 +331,36 @@ export function createWorkerOrt(
       },
     },
   };
+}
+
+async function settledWithin(work: Promise<unknown>, timeoutMs: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  return Promise.race([
+    work.then(() => true),
+    new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * Drop every session and all queued work now. Loads and benchmarks of a
+ * superseded engine generation fail fast instead of delaying the next one.
+ */
+export function retireOrtWorker(reason: string): void {
+  if (!activeWorker) return;
+  activeWorker.superseded = true;
+  activeWorker.retire(reason);
+}
+
+/** Quit path: false means a native call is still running after `timeoutMs`. */
+export async function shutdownOrtRuntime(timeoutMs = 2_000): Promise<boolean> {
+  shuttingDown = true;
+  retireOrtWorker('application is quitting');
+  return settledWithin(Promise.all([...retiring].map((worker) => worker.exited)), timeoutMs);
+}
+
+/** Leaving normally in this state would abort the process and look like a crash. */
+export function inferenceStillRunning(): boolean {
+  return retiring.size > 0;
 }
 
 let shared: OrtModule | null = null;

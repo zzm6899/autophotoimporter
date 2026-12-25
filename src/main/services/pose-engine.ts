@@ -25,7 +25,7 @@ import { app } from 'electron';
 import { log } from '../logger';
 import type { PoseKeypoint, PoseKeypoints } from '../../shared/types';
 import { POSE_MODEL_IDENTITY } from './face-model-manifest';
-import { getOrtRuntime, type OrtModule } from './ort-runtime';
+import { getOrtRuntime, inferenceGraceMs, type OrtModule } from './ort-runtime';
 import { coreMlCandidate, cpuThreadCount, createCoreMlGatedSession } from './inference-providers';
 
 
@@ -240,10 +240,19 @@ export class PoseInferenceCircuit {
       reject: rejectFromCircuit,
     };
     this.activeRejectors.add(activeRejector);
-    timer = setTimeout(() => this.trip(new PoseInferenceCircuitError(
-      'POSE_INFERENCE_TIMEOUT',
-      `native call exceeded ${entry.timeoutMs}ms; circuit opened until session reset`,
-    ), operationGeneration), entry.timeoutMs);
+    const onDeadline = () => {
+      // Waiting behind another model on the shared inference thread is no fault.
+      const grace = inferenceGraceMs(entry.timeoutMs);
+      if (grace > 0) {
+        timer = setTimeout(onDeadline, grace);
+        return;
+      }
+      this.trip(new PoseInferenceCircuitError(
+        'POSE_INFERENCE_TIMEOUT',
+        `native call exceeded ${entry.timeoutMs}ms; circuit opened until session reset`,
+      ), operationGeneration);
+    };
+    timer = setTimeout(onDeadline, entry.timeoutMs);
 
     // Do not invoke queued native work after a synchronous lifecycle reset.
     // Once work starts it is not cancellable; PoseSessionRuntime retains it.

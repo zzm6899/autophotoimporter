@@ -8,6 +8,7 @@
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import type { OrtModule, OrtSessionLike } from './ort-runtime';
+import { inferenceGraceMs, nativeRunMs } from './ort-runtime';
 
 export type InferenceProvider = 'cpu' | 'dml' | 'coreml';
 
@@ -124,10 +125,16 @@ const PROBE_TIMEOUT_MS = 20_000;
 function bounded<T>(work: Promise<T>, label: string, onLate?: (value: T) => void): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     let expired = false;
-    const timer = setTimeout(() => {
+    const onDeadline = () => {
+      const grace = inferenceGraceMs(PROBE_TIMEOUT_MS, PROBE_TIMEOUT_MS);
+      if (grace > 0) {
+        timer = setTimeout(onDeadline, grace);
+        return;
+      }
       expired = true;
       reject(new Error(`${label} exceeded ${PROBE_TIMEOUT_MS}ms`));
-    }, PROBE_TIMEOUT_MS);
+    };
+    let timer = setTimeout(onDeadline, PROBE_TIMEOUT_MS);
     work.then(
       (value) => { clearTimeout(timer); if (expired) onLate?.(value); else resolve(value); },
       (error) => { clearTimeout(timer); reject(error); },
@@ -152,7 +159,7 @@ async function measure(
     outputs = await bounded(
       session.run({ [input]: new runtime.Tensor(probe.type, data, probe.dims) }), 'provider probe',
     );
-    if (index >= warmup) total += performance.now() - startedAt;
+    if (index >= warmup) total += nativeRunMs(outputs) ?? performance.now() - startedAt;
   }
   return { avgMs: total / runs, outputs };
 }

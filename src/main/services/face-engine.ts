@@ -51,7 +51,7 @@ import {
   type FaceModelRole,
 } from './face-model-manifest';
 import type { PoseKeypoints } from '../../shared/types';
-import { getOrtRuntime, getOrtRuntimeDiagnostics, type OrtModule } from './ort-runtime';
+import { getOrtRuntime, getOrtRuntimeDiagnostics, inferenceGraceMs, nativeRunMs, retireOrtWorker, type OrtModule } from './ort-runtime';
 import {
   coreMlCandidate,
   cpuThreadCount,
@@ -812,11 +812,21 @@ export class FaceInferenceCircuit {
       reject: rejectFromCircuit,
     };
     this.activeRejectors.add(activeRejector);
-    timer = setTimeout(() => this.trip(new FaceInferenceCircuitError(
-      'FACE_INFERENCE_TIMEOUT',
-      this.stage,
-      `native call exceeded ${entry.timeoutMs}ms; circuit opened until session reset`,
-    )), entry.timeoutMs);
+    const onDeadline = () => {
+      // Every model shares one inference thread. Waiting behind another model's
+      // load or run is not a fault of this session.
+      const grace = inferenceGraceMs(entry.timeoutMs);
+      if (grace > 0) {
+        timer = setTimeout(onDeadline, grace);
+        return;
+      }
+      this.trip(new FaceInferenceCircuitError(
+        'FACE_INFERENCE_TIMEOUT',
+        this.stage,
+        `native call exceeded ${entry.timeoutMs}ms; circuit opened until session reset`,
+      ));
+    };
+    timer = setTimeout(onDeadline, entry.timeoutMs);
 
     Promise.resolve()
       .then(entry.work)
@@ -1052,11 +1062,11 @@ async function warmBenchmarkSession(
     : model === 'person' ? PERSON_INFERENCE_TIMEOUT_MS : DETECTOR_INFERENCE_TIMEOUT_MS;
   for (let i = 0; i < iterations; i++) {
     const t = performance.now();
-    await benchmarkCircuit.run(
+    const result = await benchmarkCircuit.run<object>(
       () => session.run({ [inputName]: tensor }),
       timeoutMs,
     );
-    times.push(performance.now() - t);
+    times.push(nativeRunMs(result) ?? performance.now() - t);
   }
   const warm = times.slice(Math.min(2, Math.max(0, times.length - 1)));
   return warm.reduce((sum, value) => sum + value, 0) / Math.max(1, warm.length);
@@ -1299,6 +1309,7 @@ interface EyeSessions { classifier: any; confirmation: any }
 let eyeSessions: EyeSessions | null = null;
 let eyeSessionPromise: Promise<EyeSessions | null> | null = null;
 let eyeModelFailure: string | undefined;
+let eyeModelsMissing = false;
 
 async function resolveVerifiedEyeModel(role: keyof EyeSessions): Promise<string> {
   const identity = EYE_STATE_MODEL_IDENTITIES[role];
@@ -1309,6 +1320,7 @@ async function resolveVerifiedEyeModel(role: keyof EyeSessions): Promise<string>
   for (const candidate of candidates) {
     if (existsSync(candidate) && await verifyModelFileDigest(candidate, identity.sha256)) return candidate;
   }
+  eyeModelsMissing = true;
   throw new Error(`verified eye-state model is unavailable: ${identity.fileName}`);
 }
 
@@ -1382,6 +1394,9 @@ export async function disposeFaceEngine(): Promise<void> {
   // Reject active/queued native callers before awaiting session.release(); a
   // release can itself wait on a stuck native invocation.
   resetFaceInferenceCircuits('face engine disposed or reconfigured');
+  // Superseded loads and benchmarks stop here instead of holding up the next
+  // generation, which starts on its own thread.
+  retireOrtWorker('face engine disposed or reconfigured');
   // Retire the captured pair instead of releasing it directly. Native ORT work
   // cannot be cancelled after a circuit timeout/reset; the active-native count
   // closes the pair only after the actual Run promise settles.
@@ -2275,17 +2290,18 @@ async function annotateEyeState(input: {
   surface: { width: number; height: number; bitmap: () => Buffer };
   sourceWidth: number;
   sourceHeight: number;
-}): Promise<FaceBox[]> {
+}): Promise<{ boxes: FaceBox[]; complete: boolean }> {
   const { boxes, landmarks, surface } = input;
   try {
     const sessions = await loadEyeSessions();
-    if (!sessions) return boxes;
+    // Missing weights stay missing until an update; a failed load is retried.
+    if (!sessions) return { boxes, complete: eyeModelsMissing };
     const selected = boxes
       .map((box, index) => ({ index, area: box.width * box.height, score: box.score, points: landmarks[index] }))
       .filter((face): face is typeof face & { points: FaceLandmarks } => !!face.points && face.score >= 0.8)
       .sort((left, right) => right.area - left.area)
       .slice(0, MAX_EYE_STATE_FACES);
-    if (selected.length === 0) return boxes;
+    if (selected.length === 0) return { boxes, complete: true };
 
     const patches = new Map<number, Uint8Array>();
     const pending: typeof selected = [];
@@ -2369,13 +2385,16 @@ async function annotateEyeState(input: {
       }
     }
     const evaluated = new Set(selected.map((face) => face.index));
-    return boxes.map((box, index) => evaluated.has(index)
-      ? { ...box, ...(states.get(index) ?? { eyeState: 'unknown' as const }) }
-      : box);
+    return {
+      boxes: boxes.map((box, index) => evaluated.has(index)
+        ? { ...box, ...(states.get(index) ?? { eyeState: 'unknown' as const }) }
+        : box),
+      complete: true,
+    };
   } catch (error) {
     log.warn('[face-engine] optional eye-state stage failed:',
       error instanceof Error ? error.message : String(error));
-    return boxes;
+    return { boxes, complete: false };
   }
 }
 
@@ -3912,7 +3931,7 @@ async function _analyzeFacesInner(
       boxes = eyeDetail.boxes;
       eyeDetailComplete = eyeDetail.complete;
       if (boxes.length > 0) {
-        boxes = await annotateEyeState({
+        const eyeState = await annotateEyeState({
           imagePath,
           orientation,
           boxes,
@@ -3921,6 +3940,9 @@ async function _analyzeFacesInner(
           sourceWidth: prepared.sourceWidth,
           sourceHeight: prepared.sourceHeight,
         });
+        boxes = eyeState.boxes;
+        // Cached as done only when it ran, so a failed photo is tried again.
+        eyeDetailComplete &&= eyeState.complete;
       }
     }
     await yieldToEventLoop();

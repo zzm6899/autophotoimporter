@@ -9,6 +9,7 @@ import { PREVIEW_PROTOCOL_SCHEME } from '../shared/types';
 import { getImagePreprocessSupervisor } from './services/image-preprocess-supervisor';
 import { runPoseModelSmoke } from './services/pose-engine';
 import { diagnoseFaceEngine } from './services/face-engine';
+import { inferenceStillRunning } from './services/ort-runtime';
 import { setPreviewDisplayPixels } from './services/exif-parser';
 
 if (started) {
@@ -656,6 +657,12 @@ app.on('ready', () => {
 app.on('will-quit', () => {
   log.info('App will quit');
   globalShortcut.unregisterAll();
+});
+
+app.on('quit', () => {
+  // Everything is saved by now. Node aborts if a model is still loading on the
+  // inference thread at exit, which the OS would report as a crash.
+  if (inferenceStillRunning()) process.kill(process.pid, 'SIGKILL');
 });
 
 app.on('window-all-closed', () => {

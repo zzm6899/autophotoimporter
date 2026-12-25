@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { createWorkerOrt } from '../ort-runtime';
+import { createWorkerOrt, inferenceGraceMs, inferenceStillRunning, nativeRunMs, retireOrtWorker } from '../ort-runtime';
 
 // A synchronous stand-in with onnxruntime-node 1.21's blocking behaviour.
 const FAKE_ORT = `
@@ -93,5 +93,53 @@ describe('worker-hosted inference', () => {
     await session.run({ x: new ort.Tensor('float32', Float32Array.of(1), [1]) });
     expect(run.mock.calls[0][0].x).toBeInstanceOf(Tensor);
     expect(onFallback).toHaveBeenCalledOnce();
+  });
+
+  it('puts only the call in progress on the clock, not the ones queued behind it', async () => {
+    const ort = createWorkerOrt(modulePath, direct);
+    const slow = await ort.InferenceSession.create('ok.onnx', { blockMs: 150 });
+    const quick = await ort.InferenceSession.create('ok.onnx', {});
+    const input = { x: new ort.Tensor('float32', Float32Array.of(1), [1]) };
+    const first = slow.run(input);
+    const queued = quick.run(input);
+    expect(inferenceGraceMs(1_000)).toBeGreaterThan(500);
+    expect(inferenceGraceMs(0)).toBe(0);
+    expect(nativeRunMs(await first)).toBeGreaterThanOrEqual(140);
+    expect(nativeRunMs(await queued)).toBeLessThan(100);
+    expect(inferenceGraceMs(1_000)).toBe(0);
+    await Promise.all([slow.release(), quick.release()]);
+  });
+
+  it('drops superseded work at once while the busy thread finishes, and serves the next generation', async () => {
+    const ort = createWorkerOrt(modulePath, direct);
+    const old = await ort.InferenceSession.create('ok.onnx', { blockMs: 400 });
+    const input = { x: new ort.Tensor('float32', Float32Array.of(1), [1]) };
+    const running = old.run(input);
+    const waiting = ort.InferenceSession.create('ok.onnx', {});
+    waiting.catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const at = Date.now();
+    retireOrtWorker('reset');
+    await expect(running).rejects.toThrow('reset');
+    await expect(waiting).rejects.toThrow();
+    expect(Date.now() - at).toBeLessThan(100);
+    expect(inferenceStillRunning()).toBe(true);
+    const next = await ort.InferenceSession.create('ok.onnx', {});
+    expect((await next.run(input)).y.data[0]).toBe(2);
+    await next.release();
+    await vi.waitFor(() => expect(inferenceStillRunning()).toBe(false), 2_000);
+  });
+
+  it('waits a bounded time for a busy thread on quit and starts nothing new', async () => {
+    vi.resetModules();
+    const runtime = await import('../ort-runtime');
+    const ort = runtime.createWorkerOrt(modulePath, direct);
+    const session = await ort.InferenceSession.create('ok.onnx', { blockMs: 400 });
+    session.run({ x: new ort.Tensor('float32', Float32Array.of(1), [1]) }).catch(() => undefined);
+    expect(await runtime.shutdownOrtRuntime(20)).toBe(false);
+    expect(runtime.inferenceStillRunning()).toBe(true);
+    await expect(ort.InferenceSession.create('ok.onnx', {})).rejects.toThrow('shutting down');
+    expect(await runtime.shutdownOrtRuntime(3_000)).toBe(true);
+    expect(runtime.inferenceStillRunning()).toBe(false);
   });
 });
