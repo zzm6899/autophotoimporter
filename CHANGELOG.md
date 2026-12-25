@@ -5,7 +5,7 @@
 ## 1.5.21
 
 ### Added
-- Closed-eye detection. Faces with clearly closed eyes get a badge, and bursts prefer the frame with more eyes open. It stays silent when unsure, so it misses many blinks rather than flagging open eyes.
+- Closed-eye detection. Faces that look closed-eyed get a badge, and bursts prefer the frame with more eyes open. It misses many blinks and can misread a squint or a big smile, so closed eyes alone never suggest a reject.
 - CoreML face and person detection on Apple Silicon, used only when it matches the CPU result and is faster.
 - Viewer zoom loads the photo's full resolution and shows how close you are to actual pixels.
 
