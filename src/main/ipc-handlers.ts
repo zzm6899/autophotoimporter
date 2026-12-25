@@ -2385,7 +2385,7 @@ async function downloadInstallerAsset(downloadUrl: string, versionLabel: string)
   }
   const fallbackName = `Keptra-${versionLabel}${installerExtensionForPlatform(currentUrl)}`;
   const fileName = sanitizeDownloadName(fileNameFromHeader || path.basename(new URL(currentUrl).pathname) || fallbackName);
-  if (process.platform === 'darwin' && process.arch === 'x64' && /arm64/i.test(fileName)) {
+  if (process.platform === 'darwin' && process.arch === 'x64' && !app.runningUnderARM64Translation && /arm64/i.test(fileName)) {
     // The hosted feed carries one Mac DMG, and an Apple Silicon build cannot
     // launch on an Intel Mac. Say so instead of handing over a dead installer.
     await response.body.cancel().catch(() => undefined);
