@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { applyVisualGroupAssignments, buildVisualGroupAssignments, invalidateSceneSubjectAnalysis, mergeReviewPatch, mergeReviewScorePatches, reducer, stagePendingCommittedReviewPatches, stagePendingReviewGroupPatches, visualGroupAssignmentChanges, type Action, type AppPhase, type ReviewPatch } from '../ImportContext';
+import { applyVisualGroupAssignments, buildVisualGroupAssignments, invalidateSceneSubjectAnalysis, mergeReviewPatch, mergeReviewScorePatches, queueBestPaths, reducer, stagePendingCommittedReviewPatches, stagePendingReviewGroupPatches, visualGroupAssignmentChanges, type Action, type AppPhase, type ReviewPatch } from '../ImportContext';
 import type { MediaFile, ImportProgress, ImportResult, SaveFormat } from '../../../shared/types';
 import { DEFAULT_VIEW_OVERLAY_PREFERENCES, FOLDER_PRESETS } from '../../../shared/types';
 
@@ -165,6 +165,44 @@ function embeddingHex(values: number[]): string {
 }
 
 describe('ImportContext reducer', () => {
+  describe('undo', () => {
+    it('reverts the decision but keeps thumbnails, AI evidence and rows that arrived since', () => {
+      const picked = reducer(makeState({ files: [makeFile({ path: '/a.jpg' }), makeFile({ path: '/b.jpg' })] }), {
+        type: 'SET_PICK', filePath: '/a.jpg', pick: 'selected',
+      });
+      const later = {
+        ...picked,
+        files: [
+          { ...picked.files[0], thumbnail: 'thumb-a', reviewScore: 81 },
+          { ...picked.files[1], thumbnail: 'thumb-b' },
+          makeFile({ path: '/c.jpg' }),
+        ],
+      };
+      const undone = reducer(later, { type: 'UNDO_FILE_EDIT' });
+      expect(undone.files).toHaveLength(3);
+      expect(undone.files[0]).toMatchObject({ thumbnail: 'thumb-a', reviewScore: 81 });
+      expect(undone.files[0].pick).toBeUndefined();
+      expect(undone.files[1]).toBe(later.files[1]);
+      expect(undone.fileHistory).toHaveLength(0);
+    });
+
+    it('rates a selection as one undoable edit', () => {
+      const files = [makeFile({ path: '/a.jpg', rating: 2 }), makeFile({ path: '/b.jpg' }), makeFile({ path: '/c.jpg' })];
+      const rated = reducer(makeState({ files }), { type: 'SET_RATING_BATCH', filePaths: ['/a.jpg', '/b.jpg'], rating: 5 });
+      expect(rated.files.map((file) => file.rating)).toEqual([5, 5, undefined]);
+      expect(rated.fileHistory).toHaveLength(1);
+      expect(reducer(rated, { type: 'UNDO_FILE_EDIT' }).files.map((file) => file.rating)).toEqual([2, undefined, undefined]);
+    });
+
+    it('cannot bring photos from the previous source back', () => {
+      const picked = reducer(makeState({ files: [makeFile({ path: '/old.jpg' })] }), {
+        type: 'SET_PICK', filePath: '/old.jpg', pick: 'rejected',
+      });
+      const switched = reducer(picked, { type: 'SELECT_SOURCE', path: '/new' });
+      expect(reducer(switched, { type: 'UNDO_FILE_EDIT' }).files).toEqual([]);
+    });
+  });
+
   describe('CULL_TO_TARGET', () => {
     it('culls photos down to the target budget, leaving videos untouched', () => {
       const photos = Array.from({ length: 20 }, (_, i) =>
@@ -1034,63 +1072,14 @@ describe('ImportContext reducer', () => {
       expect(next.files[0].faceGroupSize).toBe(2);
     });
 
-    it('picks best in visual groups and records undo history', () => {
-      const files = [
-        makeFile({ path: '/a.jpg', visualGroupId: 'g1', visualGroupSize: 2, reviewScore: 20, sharpnessScore: 20 }),
-        makeFile({ path: '/b.jpg', visualGroupId: 'g1', visualGroupSize: 2, rating: 5, reviewScore: 80, sharpnessScore: 80 }),
-      ];
-      const next = reducer(makeState({ files }), { type: 'PICK_BEST_IN_GROUPS' });
-      expect(next.files.find((f) => f.path === '/b.jpg')?.pick).toBe('selected');
-      expect(next.files.find((f) => f.path === '/a.jpg')?.pick).toBe('rejected');
-      expect(next.fileHistory).toHaveLength(1);
-    });
-
-    it('does not promote a manually rejected rated file when picking best in groups', () => {
-      const files = [
-        makeFile({ path: '/rejected-star.jpg', visualGroupId: 'g1', visualGroupSize: 2, pick: 'rejected', rating: 5, reviewScore: 96, sharpnessScore: 220, subjectSharpnessScore: 180 }),
-        makeFile({ path: '/usable.jpg', visualGroupId: 'g1', visualGroupSize: 2, reviewScore: 70, sharpnessScore: 130, subjectSharpnessScore: 110 }),
-      ];
-      const next = reducer(makeState({ files }), { type: 'PICK_BEST_IN_GROUPS' });
-
-      expect(next.files.find((f) => f.path === '/usable.jpg')?.pick).toBe('selected');
-      expect(next.files.find((f) => f.path === '/rejected-star.jpg')?.pick).toBe('rejected');
-    });
-
-    it('keeps manual picks from overriding a stronger group best', () => {
-      const files = [
-        makeFile({ path: '/manual-pick.jpg', visualGroupId: 'g1', visualGroupSize: 2, pick: 'selected', reviewScore: 50, sharpnessScore: 70, subjectSharpnessScore: 70 }),
-        makeFile({ path: '/quality-best.jpg', visualGroupId: 'g1', visualGroupSize: 2, reviewScore: 70, sharpnessScore: 95, subjectSharpnessScore: 95 }),
-      ];
-      const next = reducer(makeState({ files }), { type: 'PICK_BEST_IN_GROUPS' });
-
-      expect(next.files.find((f) => f.path === '/quality-best.jpg')?.pick).toBe('selected');
-      expect(next.files.find((f) => f.path === '/manual-pick.jpg')?.pick).toBe('rejected');
-    });
-
-    it('picks best in groups from supplied merged review files', () => {
-      const files = [
-        makeFile({ path: '/stale-best.jpg', visualGroupId: 'g1', visualGroupSize: 2, reviewScore: 90, sharpnessScore: 180 }),
-        makeFile({ path: '/fresh-best.jpg', visualGroupId: 'g1', visualGroupSize: 2, reviewScore: 20, sharpnessScore: 20 }),
-      ];
-      const mergedFiles = [
-        { ...files[0], reviewScore: 24, sharpnessScore: 35, subjectSharpnessScore: 20, blurRisk: 'high' as const },
-        { ...files[1], reviewScore: 94, sharpnessScore: 220, subjectSharpnessScore: 180, blurRisk: 'low' as const },
-      ];
-      const next = reducer(makeState({ files }), { type: 'PICK_BEST_IN_GROUPS', files: mergedFiles });
-      expect(next.files.find((f) => f.path === '/fresh-best.jpg')?.pick).toBe('selected');
-      expect(next.files.find((f) => f.path === '/stale-best.jpg')?.pick).toBe('rejected');
-    });
-
     it('never treats a similar-face identity as a reject group', () => {
       const files = [
         makeFile({ path: '/hyrox-run.jpg', faceGroupId: 'same-person', faceGroupSize: 2, reviewScore: 92, sharpnessScore: 180 }),
         makeFile({ path: '/hyrox-sled.jpg', faceGroupId: 'same-person', faceGroupSize: 2, reviewScore: 55, sharpnessScore: 95 }),
       ];
 
-      const picked = reducer(makeState({ files }), { type: 'PICK_BEST_IN_GROUPS' });
       const culled = reducer(makeState({ files }), { type: 'AUTO_CULL_SAFE' });
 
-      expect(picked.files.map((item) => item.pick)).toEqual([undefined, undefined]);
       expect(culled.files.map((item) => item.pick)).toEqual([undefined, undefined]);
     });
 
@@ -1127,6 +1116,34 @@ describe('ImportContext reducer', () => {
 
       const undone = reducer(next, { type: 'UNDO_FILE_EDIT' });
       expect(undone.files.every((file) => file.pick === undefined)).toBe(true);
+    });
+
+    it('queues both halves of a RAW+JPEG keeper and counts the pair as one quota slot', () => {
+      const shot = (stem: string, ext: string, score: number, index: number) => makeFile({
+        path: `/${stem}${ext}`, name: `${stem}${ext}`, extension: ext, burstId: 'b1', burstSize: 6, burstIndex: index,
+        reviewScore: score, sharpnessScore: 100 + score, subjectSharpnessScore: 100 + score, blurRisk: 'low',
+      });
+      const files = [
+        shot('DSC_1', '.jpg', 90, 1), shot('DSC_1', '.nef', 90, 1),
+        shot('DSC_2', '.jpg', 80, 2), shot('DSC_2', '.nef', 80, 2),
+        shot('DSC_3', '.jpg', 60, 3), shot('DSC_3', '.nef', 60, 3),
+      ];
+      expect(queueBestPaths(files, { keeperQuota: 'best-1' })).toEqual(['/DSC_1.jpg', '/DSC_1.nef']);
+      expect(queueBestPaths(files, { keeperQuota: 'top-2' })).toEqual(['/DSC_1.jpg', '/DSC_1.nef', '/DSC_2.jpg', '/DSC_2.nef']);
+      const rejectedHalf = files.map((file) => file.path === '/DSC_1.nef' ? { ...file, pick: 'rejected' as const } : file);
+      expect(queueBestPaths(rejectedHalf, { keeperQuota: 'best-1' })).toEqual(['/DSC_1.jpg']);
+    });
+
+    it('queues a keeper per scene when one burst runs across two subjects', () => {
+      const frame = (name: string, visualHash: string, score: number, index: number) => makeFile({
+        path: `/${name}.jpg`, name: `${name}.jpg`, visualHash, burstId: 'b1', burstSize: 4, burstIndex: index,
+        reviewScore: score, sharpnessScore: 100 + score, subjectSharpnessScore: 100 + score, blurRisk: 'low',
+      });
+      const files = [
+        frame('stage-a', '0000000000000000', 90, 1), frame('stage-b', '0000000000000001', 70, 2),
+        frame('crowd-a', 'ffffffffffffffff', 72, 3), frame('crowd-b', 'fffffffffffffffe', 60, 4),
+      ];
+      expect(queueBestPaths(files, { keeperQuota: 'best-1' })).toEqual(['/stage-a.jpg', '/crowd-a.jpg']);
     });
 
     it('queues focused keepable standalone photos', () => {
