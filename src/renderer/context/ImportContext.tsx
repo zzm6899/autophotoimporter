@@ -265,7 +265,6 @@ export type Action =
   | { type: 'SET_EXPOSURE_ADJUSTMENT'; filePaths: string[]; stops: number }
   | { type: 'NUDGE_EXPOSURE_ADJUSTMENT'; filePaths: string[]; delta: number }
   | { type: 'NORMALIZE_SELECTION_TO_FOCUSED'; filePaths: string[]; anchorPath: string }
-  | { type: 'PICK_BURST_KEEPERS' }
   | { type: 'CULL_TO_TARGET'; target: number; perGroupCap?: number }
   | { type: 'SET_SHARPNESS_BATCH'; scores: Record<string, number> }
   | { type: 'SET_REVIEW_SCORES'; scores: Record<string, Partial<MediaFile>> }
@@ -281,7 +280,6 @@ export type Action =
   | { type: 'GROUP_VISUAL_DUPLICATES'; threshold?: number; files?: MediaFile[]; assignments?: ReviewGroupAssignments }
   | { type: 'GROUP_FACE_SIMILAR'; threshold?: number; embeddingThreshold?: number; files?: MediaFile[]; assignments?: ReviewGroupAssignments }
   | { type: 'GROUP_SCENE_BUCKETS' }
-  | { type: 'PICK_BEST_IN_GROUPS'; files?: MediaFile[] }
   | { type: 'QUEUE_BEST' }
   | { type: 'AUTO_CULL_SAFE'; files?: MediaFile[] }
   | { type: 'APPLY_AUTO_CULL_PROPOSAL'; keep: string[]; reject: string[] }
@@ -386,11 +384,9 @@ function trackSessionFileChanges(action: Action): void {
     case 'SET_BURST_WINDOW':
     case 'SET_EVENT_MODE':
     case 'CLEAR_EXPOSURE_ANCHOR':
-    case 'PICK_BURST_KEEPERS':
     case 'CULL_TO_TARGET':
     case 'APPLY_REVIEW_SNAPSHOT':
     case 'GROUP_SCENE_BUCKETS':
-    case 'PICK_BEST_IN_GROUPS':
     case 'AUTO_CULL_SAFE':
     case 'SYNC_EDITS_FROM_FOCUSED':
     case 'REJECT_DUPLICATES':
@@ -1365,29 +1361,6 @@ export function reducer(state: State, action: Action): State {
         exposureAnchorPath: anchor.path,
       };
     }
-    case 'PICK_BURST_KEEPERS': {
-      const groups = new Map<string, MediaFile[]>();
-      for (const f of state.files) {
-        if (f.burstId && f.burstSize && f.burstSize > 1) {
-          groups.set(f.burstId, [...(groups.get(f.burstId) ?? []), f]);
-        }
-      }
-      const keepers = new Set<string>();
-      for (const group of groups.values()) {
-        const sorted = group.slice().sort((a, b) =>
-          Number(!!b.isProtected) - Number(!!a.isProtected) ||
-          (b.rating ?? 0) - (a.rating ?? 0) ||
-          (b.sharpnessScore ?? -1) - (a.sharpnessScore ?? -1) ||
-          (a.burstIndex ?? 0) - (b.burstIndex ?? 0),
-        );
-        if (sorted[0]) keepers.add(sorted[0].path);
-      }
-      return withFileHistory(state, state.files.map((f) =>
-        f.burstId && groups.has(f.burstId)
-          ? { ...f, pick: keepers.has(f.path) ? 'selected' : 'rejected' }
-          : f,
-      ));
-    }
     case 'CULL_TO_TARGET': {
       // Cull the whole batch down to a hard keeper budget. Keeps the strongest
       // frame per burst/visual/face group first (variety), always retains
@@ -1482,21 +1455,6 @@ export function reducer(state: State, action: Action): State {
     }
     case 'GROUP_SCENE_BUCKETS':
       return { ...state, files: assignSceneBuckets(state.files, state.eventMode) };
-    case 'PICK_BEST_IN_GROUPS': {
-      const groupFiles = action.files ?? state.files;
-      const groups = collectReviewGroups(groupFiles);
-      const keepers = new Set<string>();
-      for (const group of groups.values()) {
-        const best = bestInGroup(group);
-        if (best) keepers.add(best.path);
-      }
-      return withFileHistory(state, state.files.map((f) => {
-        const inGroup =
-          (f.visualGroupId && groups.has(`visual:${f.visualGroupId}`)) ||
-          (f.burstId && groups.has(`burst:${f.burstId}`));
-        return inGroup ? { ...f, pick: keepers.has(f.path) ? 'selected' : 'rejected' } : f;
-      }));
-    }
     case 'QUEUE_BEST': {
       const next = queueBestPaths(state.files, {
         eventMode: state.eventMode,
@@ -2154,10 +2112,7 @@ export function ImportProvider({ children }: { children: ReactNode }) {
       return;
     }
     // Grouped bulk decisions depend on AI data held in the overlay.
-    if (
-      action.type === 'AUTO_CULL_SAFE' ||
-      action.type === 'PICK_BEST_IN_GROUPS'
-    ) {
+    if (action.type === 'AUTO_CULL_SAFE') {
       rawDispatch({
         ...action,
         files: mergeReviewScoreOverlay(stateRef.current.files, reviewScoresRef.current),
