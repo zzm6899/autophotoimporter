@@ -2,7 +2,7 @@ import { useMemo, useEffect, useCallback, useRef, useState, useDeferredValue } f
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { AlertTriangle, ClipboardCheck, Copy, Download, Eye, Gauge, ListChecks, MoreHorizontal, Pause, Play, RefreshCw, ShieldCheck, Sparkles, Trash2, Users, Wand2 } from 'lucide-react';
 // Main grid / single / split view orchestrator.
-import { queueBestPaths, useAppState, useAppDispatch, useMergedFiles, useReviewScoreOverlay, useSettledFiles } from '../context/ImportContext';
+import { collectReviewGroups, queueBestPaths, useAppState, useAppDispatch, useMergedFiles, useReviewScoreOverlay, useSettledFiles } from '../context/ImportContext';
 import type { FilterMode } from '../context/ImportContext';
 import { useFileScanner } from '../hooks/useFileScanner';
 import { useImport } from '../hooks/useImport';
@@ -22,6 +22,7 @@ import { getCataloguePathIndex } from '../utils/catalogueDelta';
 import { getSourceFolderLabel, isPathInsideSourceRoot } from '../utils/sourcePath';
 import { clampStops, getEffectiveExposureStops, getNormalizedExposureStops, normalizeExposureStops } from '../../shared/exposure';
 import { buildAutoCullProposal, cosineSimilarity, deserializeEmbedding, FACE_GROUP_EMBEDDING_THRESHOLD, faceSignalConfidence, focusQuality, hasCullingAnalysis, humanMomentQuality, isAutoCullBulkDecisionEligible, isUsablyFocused, type FaceIdentityGroup } from '../../shared/review';
+import { findRawJpegPartners } from '../../shared/shot-groups';
 import { needsSecondPass } from '../../shared/review-lane';
 import { useFaceIdentityWorker } from '../hooks/useFaceIdentityWorker';
 import { analyzeSceneFromImage } from '../utils/sceneAnalysis';
@@ -552,6 +553,30 @@ export function reconcileOptionalReviewFeatureAvailability(
     if (completed[feature]) delete next[feature];
   }
   return next;
+}
+
+function isManualKeeper(file: MediaFile): boolean {
+  return file.pick !== 'rejected' && (!!file.isProtected || (file.rating ?? 0) > 0 || file.pick === 'selected');
+}
+
+/**
+ * Photos a "keep this one, reject the rest" decision must not reject: the
+ * winner, everything the photographer already chose, and the other half of
+ * each of those RAW+JPEG pairs. An explicit manual reject still wins.
+ */
+export function comparisonKeepPaths(files: MediaFile[], winnerPath: string): Set<string> {
+  const keep = new Set(files
+    .filter((file) => file.path === winnerPath || isManualKeeper(file))
+    .map((file) => file.path));
+  return withPairPartners(files, keep);
+}
+
+export function withPairPartners(files: MediaFile[], keep: ReadonlySet<string>): Set<string> {
+  const result = new Set(keep);
+  for (const [path, partner] of findRawJpegPartners(files)) {
+    if (keep.has(path) && partner.pick !== 'rejected') result.add(partner.path);
+  }
+  return result;
 }
 
 export function bestOfAutomaticDecision(
@@ -4167,37 +4192,31 @@ export function ThumbnailGrid() {
   }, [cullConfidence, decisionReasons, dispatch, files, groupPhotoEveryoneGood, keeperQuota, openDecisionPreview, queueActionsDisabled, queuedPaths, skipDuplicates]);
 
   const openPickBestGroupsPreview = useCallback(() => {
-    const groups = new Map<string, MediaFile[]>();
-    const add = (key: string, file: MediaFile) => groups.set(key, [...(groups.get(key) ?? []), file]);
-    for (const file of files) {
-      if (file.burstId && (file.burstSize ?? 0) > 1) add(`burst:${file.burstId}`, file);
-      if (file.visualGroupId && (file.visualGroupSize ?? 0) > 1) add(`visual:${file.visualGroupId}`, file);
-    }
+    const groups = collectReviewGroups(files);
     const groupedPaths = new Set<string>();
-    const keep = new Set<string>();
+    const winners = new Set<string>();
     const labels = new Map<string, Set<string>>();
     for (const [key, group] of groups) {
       if (group.length < 2) continue;
       const groupType = key.split(':', 1)[0];
       for (const file of group) {
         const reliableAnalysis = isAutoCullBulkDecisionEligible(file, eventMode);
-        const manualKeeper = file.pick !== 'rejected' && (
-          file.isProtected || (file.rating ?? 0) > 0 || file.pick === 'selected'
-        );
+        const manualKeeper = isManualKeeper(file);
         if (file.pick !== 'rejected' && (reliableAnalysis || manualKeeper)) groupedPaths.add(file.path);
         const current = labels.get(file.path) ?? new Set<string>();
         current.add(`${groupType} · ${group.length} photos`);
         labels.set(file.path, current);
         // An explicit reject is the photographer's latest decision and must win
         // over older protection/rating metadata.
-        if (file.pick !== 'rejected' && (file.isProtected || (file.rating ?? 0) > 0 || file.pick === 'selected')) keep.add(file.path);
+        if (manualKeeper) winners.add(file.path);
       }
       const winner = rankBestOfSelection(group.filter((file) => {
         if (file.pick === 'rejected') return false;
         return isAutoCullBulkDecisionEligible(file, eventMode);
       }))[0];
-      if (winner) keep.add(winner.path);
+      if (winner) winners.add(winner.path);
     }
+    const keep = withPairPartners(files, winners);
     const affected = files.filter((file) => groupedPaths.has(file.path));
     openDecisionPreview({
       id: `group-best:${Date.now()}`,
@@ -5373,11 +5392,7 @@ export function ThumbnailGrid() {
     )
   ), [compareDisplayFiles, getThumbnailWhiteBalance]);
   const handleCompareWinner = useCallback((winner: MediaFile) => {
-    const keep = new Set(compareDisplayFiles
-      .filter((file) => file.path === winner.path || (
-        file.pick !== 'rejected' && (file.isProtected || (file.rating ?? 0) > 0 || file.pick === 'selected')
-      ))
-      .map((file) => file.path));
+    const keep = comparisonKeepPaths(compareDisplayFiles, winner.path);
     openDecisionPreview({
       id: `compare-winner:${Date.now()}`,
       title: 'Preview comparison winner',
@@ -5391,7 +5406,7 @@ export function ThumbnailGrid() {
         reasons: decisionReasons(file, file.path === winner.path
           ? 'chosen comparison winner'
           : keep.has(file.path)
-            ? 'protected, rated or manually picked'
+            ? 'protected, rated, manually picked or paired RAW/JPEG'
             : 'other compared candidate'),
       })),
       unchangedCount: Math.max(0, files.length - compareDisplayFiles.length),
@@ -5431,11 +5446,7 @@ export function ThumbnailGrid() {
     ? bestOfAutomaticDecision(bestPanelFiles, eventMode)
     : null;
   const rejectBestPanelRest = useCallback((best: MediaFile, advanceAfterApply = false) => {
-    const keep = new Set(bestPanelFiles
-      .filter((file) => file.path === best.path || (
-        file.pick !== 'rejected' && (file.isProtected || (file.rating ?? 0) > 0 || file.pick === 'selected')
-      ))
-      .map((file) => file.path));
+    const keep = comparisonKeepPaths(bestPanelFiles, best.path);
     const decisionFiles = bestPanelFiles.filter((file) =>
       keep.has(file.path) || isAutoCullBulkDecisionEligible(file, eventMode),
     );
@@ -5453,7 +5464,7 @@ export function ThumbnailGrid() {
         reasons: decisionReasons(file, file.path === best.path
           ? 'top-ranked candidate in this comparison'
           : keep.has(file.path)
-            ? 'protected, rated or manually picked'
+            ? 'protected, rated, manually picked or paired RAW/JPEG'
             : 'lower-ranked comparable frame'),
       })),
       unchangedCount: Math.max(0, files.length - decisionFiles.length),
