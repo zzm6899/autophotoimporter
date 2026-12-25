@@ -22,7 +22,7 @@ import {
 import { bestShotScore } from '../../shared/review';
 import { Histogram } from './Histogram';
 import { applyCanvasSafeCrossOrigin, canvasSafeCrossOrigin, decodeImage, getCachedPreview, hasCachedPreview, peekDecodedPreview } from '../utils/previewCache';
-import { DETAIL_PREVIEW_WIDTH, focusLoadDelay, neededVariant, predictFrameSize, rememberFrameSize, type FrameSize, type LoadedPreview } from '../utils/previewFrame';
+import { DETAIL_PREVIEW_WIDTH, focusLoadDelay, inStoredAxes, neededVariant, predictFrameSize, rememberFrameSize, type FrameSize, type LoadedPreview } from '../utils/previewFrame';
 import { orientationQuarterTurns, orientationTransform } from '../utils/orientation';
 import { buildAiReasons } from '../utils/aiReasons';
 import { getSourceFolderLabel } from '../utils/sourcePath';
@@ -379,7 +379,7 @@ export function SingleView({ file, files, index, total }: SingleViewProps) {
         if (cancelled) return;
         setLoaded((current) => ({
           ...current,
-          [nextVariant]: { src, width: image.naturalWidth, height: image.naturalHeight },
+          [nextVariant]: { src, ...inStoredAxes({ width: image.naturalWidth, height: image.naturalHeight }, current.preview) },
         }));
       }).catch(() => undefined);
     }, isZoomed ? 0 : DETAIL_DWELL_MS);

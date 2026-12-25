@@ -16,6 +16,16 @@ function cameraKey(file: FrameFile): string {
   return `${file.cameraMake ?? ''}|${file.cameraModel ?? ''}|${file.extension}`;
 }
 
+/**
+ * Previews are measured in the sensor's stored axes. A camera JPEG served as-is
+ * keeps its EXIF rotation, which the browser applies to naturalWidth/Height
+ * even though it is painted unrotated, so turn those sizes back.
+ */
+export function inStoredAxes(size: FrameSize, reference: FrameSize | undefined): FrameSize {
+  if (!reference || (size.width > size.height) === (reference.width > reference.height)) return size;
+  return { width: size.height, height: size.width };
+}
+
 export function rememberFrameSize(file: FrameFile, size: FrameSize): void {
   if (size.width <= 0 || size.height <= 0) return;
   frameByPath.set(file.path, size);

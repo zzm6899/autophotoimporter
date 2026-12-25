@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { focusLoadDelay, neededVariant, predictFrameSize, rememberFrameSize } from '../previewFrame';
+import { focusLoadDelay, inStoredAxes, neededVariant, predictFrameSize, rememberFrameSize } from '../previewFrame';
 
 const file = (path: string, cameraModel = 'Z 8') => ({ path, extension: '.jpg', cameraMake: 'Nikon', cameraModel });
 
@@ -15,6 +15,15 @@ describe('predictFrameSize', () => {
     rememberFrameSize(file('d.jpg', 'X'), { width: 1000, height: 1000 });
     expect(predictFrameSize(file('d.jpg', 'X'), { width: 160, height: 120 })).toEqual({ width: 1000, height: 1000 });
     expect(predictFrameSize(file('e.jpg', 'new'), { width: 160, height: 120 })).toEqual({ width: 160, height: 120 });
+  });
+});
+
+describe('inStoredAxes', () => {
+  it('undoes the EXIF rotation reported for a camera JPEG served as-is', () => {
+    const preview = { width: 1920, height: 1280 };
+    expect(inStoredAxes({ width: 4000, height: 6000 }, preview)).toEqual({ width: 6000, height: 4000 });
+    expect(inStoredAxes({ width: 6000, height: 4000 }, preview)).toEqual({ width: 6000, height: 4000 });
+    expect(inStoredAxes({ width: 4000, height: 6000 }, undefined)).toEqual({ width: 4000, height: 6000 });
   });
 });
 
