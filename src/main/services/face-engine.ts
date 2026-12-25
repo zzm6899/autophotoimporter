@@ -1222,7 +1222,7 @@ async function loadSessions(): Promise<void> {
         personRequested ? resolveVerifiedModelPath('person') : Promise.resolve(null),
       ]);
 
-      log.info('[face-engine] Loading sessions (providers:', getExecutionProviders().join(','), 'threads:', Math.min(cpuCount, 6), ')');
+      log.info('[face-engine] Loading sessions (providers:', getExecutionProviders().join(','), 'threads:', cpuThreadCount(cpuCount), ')');
       if (dmlDeviceId !== undefined && getExecutionProviders().includes('dml')) {
         log.info(`[face-engine] DirectML adapter override: deviceId=${dmlDeviceId}`);
       }
@@ -1284,7 +1284,8 @@ async function loadSessions(): Promise<void> {
       const providers = [detector.diagnostic.provider, embedder?.diagnostic.provider, person?.diagnostic.provider].filter(Boolean) as string[];
       gpuAvailable = providers.includes('dml') || providers.includes('coreml');
       actualExecutionProvider = new Set(providers).size === 1 ? providers[0] : providers.join('+');
-      log.info('[face-engine] Sessions loaded - EP:', actualExecutionProvider, JSON.stringify(providerDiagnostics));
+      log.info('[face-engine] Sessions loaded - runtime:', JSON.stringify(getOrtRuntimeDiagnostics()),
+        'EP:', actualExecutionProvider, JSON.stringify(providerDiagnostics));
     } catch (e) {
       if (loadGeneration === sessionLoadGeneration) sessionLoadPromise = null;
       throw e;
@@ -4102,12 +4103,15 @@ export async function diagnoseFaceEngine(): Promise<{
   providers: string[];
   models: FaceProviderDiagnostic[];
   productionFastDetectors: ProductionFastDetectorDiagnostic;
+  inferenceRuntime: ReturnType<typeof getOrtRuntimeDiagnostics>;
+  eyeState: { available: boolean; failure?: string };
 }> {
   const t0 = Date.now();
   await loadSessions();
   const sessionLoadMs = Date.now() - t0;
 
-  const providers = getExecutionProviders();
+  const providers = coreMlCandidate(gpuFaceAccelerationEnabled)
+    ? ['coreml', 'cpu'] : getExecutionProviders();
   // Run 5 dummy detector inferences and time them
   const runtime = getOrt();
   const dummyInput = new Float32Array(1 * 3 * DETECTOR_H * DETECTOR_W);
@@ -4143,6 +4147,8 @@ export async function diagnoseFaceEngine(): Promise<{
     };
   }
 
+  const eyeReady = await loadEyeSessions() !== null;
+
   log.info('[face-engine] DIAG: EP=%s sessionLoad=%dms avgInference=%dms times=%s',
     actualExecutionProvider, sessionLoadMs, avgInferenceMs.toFixed(1), JSON.stringify(times));
 
@@ -4155,6 +4161,8 @@ export async function diagnoseFaceEngine(): Promise<{
     providers,
     models: getFaceProviderDiagnostics(),
     productionFastDetectors,
+    inferenceRuntime: getOrtRuntimeDiagnostics(),
+    eyeState: { available: eyeReady, failure: eyeModelFailure },
   };
 }
 
