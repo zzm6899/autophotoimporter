@@ -194,7 +194,7 @@ export function SingleView({ file, files, index, total }: SingleViewProps) {
       if (e.code === 'Space') {
         e.preventDefault();
         setHoldOriginal(true);
-      } else if (e.altKey && e.key.toLowerCase() === 'r') {
+      } else if (e.altKey && e.code === 'KeyR') {
         e.preventDefault();
         setManualQuarterTurns((turns) => (turns + (e.shiftKey ? 3 : 1)) % 4);
       }
@@ -783,16 +783,6 @@ export function SingleView({ file, files, index, total }: SingleViewProps) {
 
       {!isZoomed && showHistogram && imageSrc && <Histogram src={imageSrc} filter={imageFilter} />}
 
-      {!isZoomed && imageSrc && (
-        <div
-          className="absolute bottom-11 left-3 z-20 max-w-[min(560px,calc(100vw-9rem))] rounded border border-white/10 bg-black/60 px-2 py-1 text-white/90 shadow backdrop-blur-sm"
-          title={file.path}
-        >
-          <div className="truncate text-[10px] font-mono font-semibold">{file.name}</div>
-          <div className="truncate text-[9px] font-mono text-white/60">{sourceFolder}</div>
-        </div>
-      )}
-
       {!isZoomed && (file.isProtected || (file.rating && file.rating > 0)) && (
         <div className="absolute top-3 left-3 flex items-center gap-1.5 z-20">
           {file.isProtected && (
@@ -817,200 +807,214 @@ export function SingleView({ file, files, index, total }: SingleViewProps) {
         </div>
       )}
 
-      {/* Metadata HUD — hidden when zoomed */}
-      {!isZoomed && showStats && (exposure || cameraName || typeof file.exposureValue === 'number') && (
-        <div className="absolute bottom-3 left-3 right-28 flex items-end justify-between gap-2 z-[5]">
-          <div className="flex items-center gap-1.5 flex-wrap">
-            {exposure && (
-              <span className="text-[9px] font-mono text-white bg-black/70 backdrop-blur-sm px-1.5 py-0.5 rounded">
-                {exposure}
-              </span>
-            )}
-            {typeof file.exposureValue === 'number' && (
-              <span
-                className="text-[9px] font-mono text-white bg-black/70 backdrop-blur-sm px-1.5 py-0.5 rounded"
-                title="EV100 — exposure value at ISO 100"
-              >
-                EV {file.exposureValue.toFixed(2)}
-              </span>
-            )}
-            {evDelta !== undefined && !isAnchor && (
-              <span
-                className={`text-[9px] font-mono px-1.5 py-0.5 rounded ${
-                  Math.abs(evDelta) < 0.17
-                    ? 'bg-emerald-500/30 text-emerald-300'
-                    : Math.abs(evDelta) < 1
-                    ? 'bg-yellow-500/30 text-yellow-300'
-                    : 'bg-red-500/30 text-red-300'
-                }`}
-                title={`Difference vs anchor (${anchor?.name})`}
-              >
-                Δ {formatEVDelta(evDelta)}
-              </span>
-            )}
-            {matchCorrection !== undefined && (
-              <span
-                className={`text-[9px] font-mono px-1.5 py-0.5 rounded ${
-                  Math.abs(matchCorrection) < 0.17
-                    ? 'bg-emerald-500/30 text-emerald-300'
-                    : Math.abs(matchCorrection) < 1
-                    ? 'bg-sky-500/25 text-sky-200'
-                    : 'bg-orange-500/25 text-orange-200'
-                }`}
-                title={`Exposure correction needed to match anchor (${anchor?.name}) on import`}
-              >
-                Match {formatEVDelta(matchCorrection)}
-              </span>
-            )}
-            {Math.abs(manualStops) >= 0.01 && (
-              <span className="text-[9px] font-mono text-sky-300 bg-sky-500/30 px-1.5 py-0.5 rounded" title="Manual exposure offset">
-                EV {manualStops > 0 ? '+' : ''}{manualStops.toFixed(2)}
-              </span>
-            )}
-            {previewWhiteBalance && (
-              <span className="text-[9px] font-mono text-cyan-200 bg-cyan-500/25 px-1.5 py-0.5 rounded" title={photoWhiteBalance ? 'Per-photo white balance override' : 'Bulk white balance preview'}>
-                WB {formatWhiteBalanceKelvin(previewWhiteBalance.temperature)} tint {previewWhiteBalance.tint > 0 ? '+' : ''}{previewWhiteBalance.tint}
-              </span>
-            )}
-            {clippingRisk && (
-              <span className="text-[9px] font-mono text-red-300 bg-red-500/30 px-1.5 py-0.5 rounded">
-                clipping risk
-              </span>
-            )}
-            {clipping && (clipping.highlights > 0.5 || clipping.shadows > 0.5) && (
-              <span
-                className={`text-[9px] font-mono px-1.5 py-0.5 rounded ${
-                  clipping.highlights > 3 || clipping.shadows > 6
-                    ? 'text-red-300 bg-red-500/30'
-                    : 'text-yellow-300 bg-yellow-500/30'
-                }`}
-                title="Estimated clipped pixels in the current preview after EV adjustment"
-              >
-                clip H{clipping.highlights.toFixed(1)}% S{clipping.shadows.toFixed(1)}%
-              </span>
-            )}
-            {isAnchor && (
-              <span className="text-[9px] font-mono text-blue-300 bg-blue-500/30 px-1.5 py-0.5 rounded">
-                Exposure anchor
-              </span>
-            )}
-            {typeof file.exposureValue === 'number' && (
-              <button
-                type="button"
-                onClick={() => {
-                  if (isAnchor) {
-                    dispatch({ type: 'CLEAR_EXPOSURE_ANCHOR' });
-                  } else {
-                    dispatch({ type: 'SET_EXPOSURE_ANCHOR', path: file.path });
-                  }
-                }}
-                className="text-[9px] font-mono text-white/80 hover:text-white bg-black/70 backdrop-blur-sm hover:bg-black/80 px-1.5 py-0.5 rounded"
-                title={isAnchor
-                  ? 'Clear the exposure anchor and reset all normalization flags'
-                  : normalizeExposure
-                    ? 'Use this shot as the exposure anchor — others will be matched to it on import'
-                    : 'Set as exposure anchor (enable Normalize Exposure in the Output panel to apply on import)'}
-              >
-                {isAnchor ? 'Clear anchor' : 'Set as anchor'}
-              </button>
-            )}
-            {typeof file.exposureValue === 'number' && !isAnchor && anchorHasEV && (
-              <button
-                type="button"
-                onClick={() =>
-                  dispatch({
-                    type: 'SET_NORMALIZE_TO_ANCHOR',
-                    filePaths: [file.path],
-                    value: !file.normalizeToAnchor,
-                  })
-                }
-                className={`text-[9px] font-mono px-1.5 py-0.5 rounded ${
-                  file.normalizeToAnchor
-                    ? 'bg-orange-500/30 text-orange-300 hover:bg-orange-500/40'
-                    : 'text-white/80 bg-black/70 backdrop-blur-sm hover:bg-black/80 hover:text-orange-300'
-                }`}
-                title={file.normalizeToAnchor
-                  ? 'Remove: exposure will NOT be normalized to anchor on import'
-                  : saveFormat === 'original'
-                    ? 'Mark to normalize exposure to anchor (requires a transcoding save format)'
-                    : `Normalize this file's exposure to match the anchor on import`}
-              >
-                {file.normalizeToAnchor ? '⊖ Normalize' : '⊕ Normalize'}
-              </button>
-            )}
-            {canPreviewAdjust && (
-              <button
-                type="button"
-                onClick={() => setPreviewNormalized((v) => !v)}
-                className={`text-[9px] font-mono px-1.5 py-0.5 rounded ${
-                  previewNormalized
-                    ? 'bg-sky-500/30 text-sky-300 hover:bg-sky-500/40'
-                    : 'text-white/80 bg-black/70 backdrop-blur-sm hover:bg-black/80 hover:text-sky-300'
-                }`}
-                title={previewNormalized
-                  ? `Previewing anchor match (${formatEVDelta(normalizedEvDelta)}). Hold Space for original`
-                  : `Preview the anchor-match correction (${formatEVDelta(normalizedEvDelta)}). Manual EV remains live.`}
-              >
-                {previewNormalized ? (holdOriginal ? 'Original' : 'Previewing Match') : 'Preview Match'}
-              </button>
-            )}
-            {typeof file.reviewScore === 'number' && (
-              <span
-                className={`text-[9px] font-mono px-1.5 py-0.5 rounded ${
-                  file.reviewScore >= 70
-                    ? 'bg-yellow-500/30 text-yellow-300'
-                    : file.blurRisk === 'high'
-                      ? 'bg-red-500/30 text-red-300'
-                      : 'bg-black/55 text-white/90'
-                }`}
-                title={file.reviewReasons?.join(', ') || 'Smart review score'}
-              >
-                Score {file.reviewScore}
-              </span>
-            )}
-          {file.visualGroupId && (
-            <span className="text-[9px] font-mono text-blue-300 bg-blue-500/30 px-1.5 py-0.5 rounded" title={file.visualGroupId}>
-              Similar {file.visualGroupSize ?? 0}
-            </span>
+      {/* File name and metadata, hidden when zoomed. One stack so wrapped chips
+          push the name up, raised clear of the floating pick/reject toolbar. */}
+      {!isZoomed && (
+        <div className="pointer-events-none absolute bottom-14 left-3 right-3 z-[5] flex flex-col items-start gap-1.5">
+          {imageSrc && (
+            <div
+              className="pointer-events-auto max-w-[min(560px,100%)] rounded border border-white/10 bg-black/60 px-2 py-1 text-white/90 shadow backdrop-blur-sm"
+              title={file.path}
+            >
+              <div className="truncate text-[10px] font-mono font-semibold">{file.name}</div>
+              <div className="truncate text-[9px] font-mono text-white/60">{sourceFolder}</div>
+            </div>
           )}
-            {file.faceGroupId && (
-              <span className="text-[9px] font-mono text-violet-300 bg-violet-500/30 px-1.5 py-0.5 rounded" title={file.faceGroupId}>
-                Face group {file.faceGroupSize ?? 0}
-              </span>
-            )}
-            {file.faceCount ? (
-              <span className="text-[9px] font-mono text-emerald-300 bg-emerald-500/30 px-1.5 py-0.5 rounded" title="Local face detection signal">
-                Face {file.faceCount}
-              </span>
-            ) : null}
-            {file.personCount ? (
-              <span className="text-[9px] font-mono text-sky-300 bg-sky-500/30 px-1.5 py-0.5 rounded" title="ONNX person/body detection signal">
-                Person {file.personCount}
-              </span>
-            ) : null}
-            {typeof file.subjectSharpnessScore === 'number' && (
-              <span className="text-[9px] font-mono text-yellow-300 bg-yellow-500/30 px-1.5 py-0.5 rounded" title={file.subjectReasons?.join(', ') || 'Subject focus score'}>
-                Subject {file.subjectSharpnessScore}
-              </span>
-            )}
-          </div>
-          <div className="flex items-center gap-1.5">
-            {cameraName && (
-              <span className="text-[9px] font-mono text-white bg-black/70 backdrop-blur-sm px-1.5 py-0.5 rounded pointer-events-none">
-                {cameraName}
-              </span>
-            )}
-            {(file.locationName || file.gps) && (
-              <span
-                className="text-[9px] font-mono text-white bg-black/70 backdrop-blur-sm px-1.5 py-0.5 rounded pointer-events-none"
-                title={file.gps ? `${file.gps.latitude.toFixed(5)}, ${file.gps.longitude.toFixed(5)}${file.gps.altitude != null ? ` · ${Math.round(file.gps.altitude)} m` : ''}` : undefined}
-              >
-                {file.locationName
-                  ? `📍 ${file.locationName}`
-                  : `${file.gps!.latitude.toFixed(4)}, ${file.gps!.longitude.toFixed(4)}`}
-              </span>
-            )}
-          </div>
+          {showStats && (exposure || cameraName || typeof file.exposureValue === 'number') && (
+            <div className="pointer-events-auto flex w-full items-end justify-between gap-2">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {exposure && (
+                  <span className="text-[9px] font-mono text-white bg-black/70 backdrop-blur-sm px-1.5 py-0.5 rounded">
+                    {exposure}
+                  </span>
+                )}
+                {typeof file.exposureValue === 'number' && (
+                  <span
+                    className="text-[9px] font-mono text-white bg-black/70 backdrop-blur-sm px-1.5 py-0.5 rounded"
+                    title="EV100 — exposure value at ISO 100"
+                  >
+                    EV {file.exposureValue.toFixed(2)}
+                  </span>
+                )}
+                {evDelta !== undefined && !isAnchor && (
+                  <span
+                    className={`text-[9px] font-mono px-1.5 py-0.5 rounded ${
+                      Math.abs(evDelta) < 0.17
+                        ? 'bg-emerald-500/30 text-emerald-300'
+                        : Math.abs(evDelta) < 1
+                        ? 'bg-yellow-500/30 text-yellow-300'
+                        : 'bg-red-500/30 text-red-300'
+                    }`}
+                    title={`Difference vs anchor (${anchor?.name})`}
+                  >
+                    Δ {formatEVDelta(evDelta)}
+                  </span>
+                )}
+                {matchCorrection !== undefined && (
+                  <span
+                    className={`text-[9px] font-mono px-1.5 py-0.5 rounded ${
+                      Math.abs(matchCorrection) < 0.17
+                        ? 'bg-emerald-500/30 text-emerald-300'
+                        : Math.abs(matchCorrection) < 1
+                        ? 'bg-sky-500/25 text-sky-200'
+                        : 'bg-orange-500/25 text-orange-200'
+                    }`}
+                    title={`Exposure correction needed to match anchor (${anchor?.name}) on import`}
+                  >
+                    Match {formatEVDelta(matchCorrection)}
+                  </span>
+                )}
+                {Math.abs(manualStops) >= 0.01 && (
+                  <span className="text-[9px] font-mono text-sky-300 bg-sky-500/30 px-1.5 py-0.5 rounded" title="Manual exposure offset">
+                    EV {manualStops > 0 ? '+' : ''}{manualStops.toFixed(2)}
+                  </span>
+                )}
+                {previewWhiteBalance && (
+                  <span className="text-[9px] font-mono text-cyan-200 bg-cyan-500/25 px-1.5 py-0.5 rounded" title={photoWhiteBalance ? 'Per-photo white balance override' : 'Bulk white balance preview'}>
+                    WB {formatWhiteBalanceKelvin(previewWhiteBalance.temperature)} tint {previewWhiteBalance.tint > 0 ? '+' : ''}{previewWhiteBalance.tint}
+                  </span>
+                )}
+                {clippingRisk && (
+                  <span className="text-[9px] font-mono text-red-300 bg-red-500/30 px-1.5 py-0.5 rounded">
+                    clipping risk
+                  </span>
+                )}
+                {clipping && (clipping.highlights > 0.5 || clipping.shadows > 0.5) && (
+                  <span
+                    className={`text-[9px] font-mono px-1.5 py-0.5 rounded ${
+                      clipping.highlights > 3 || clipping.shadows > 6
+                        ? 'text-red-300 bg-red-500/30'
+                        : 'text-yellow-300 bg-yellow-500/30'
+                    }`}
+                    title="Estimated clipped pixels in the current preview after EV adjustment"
+                  >
+                    clip H{clipping.highlights.toFixed(1)}% S{clipping.shadows.toFixed(1)}%
+                  </span>
+                )}
+                {isAnchor && (
+                  <span className="text-[9px] font-mono text-blue-300 bg-blue-500/30 px-1.5 py-0.5 rounded">
+                    Exposure anchor
+                  </span>
+                )}
+                {typeof file.exposureValue === 'number' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (isAnchor) {
+                        dispatch({ type: 'CLEAR_EXPOSURE_ANCHOR' });
+                      } else {
+                        dispatch({ type: 'SET_EXPOSURE_ANCHOR', path: file.path });
+                      }
+                    }}
+                    className="text-[9px] font-mono text-white/80 hover:text-white bg-black/70 backdrop-blur-sm hover:bg-black/80 px-1.5 py-0.5 rounded"
+                    title={isAnchor
+                      ? 'Clear the exposure anchor and reset all normalization flags'
+                      : normalizeExposure
+                        ? 'Use this shot as the exposure anchor — others will be matched to it on import'
+                        : 'Set as exposure anchor (enable Normalize Exposure in the Output panel to apply on import)'}
+                  >
+                    {isAnchor ? 'Clear anchor' : 'Set as anchor'}
+                  </button>
+                )}
+                {typeof file.exposureValue === 'number' && !isAnchor && anchorHasEV && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      dispatch({
+                        type: 'SET_NORMALIZE_TO_ANCHOR',
+                        filePaths: [file.path],
+                        value: !file.normalizeToAnchor,
+                      })
+                    }
+                    className={`text-[9px] font-mono px-1.5 py-0.5 rounded ${
+                      file.normalizeToAnchor
+                        ? 'bg-orange-500/30 text-orange-300 hover:bg-orange-500/40'
+                        : 'text-white/80 bg-black/70 backdrop-blur-sm hover:bg-black/80 hover:text-orange-300'
+                    }`}
+                    title={file.normalizeToAnchor
+                      ? 'Remove: exposure will NOT be normalized to anchor on import'
+                      : saveFormat === 'original'
+                        ? 'Mark to normalize exposure to anchor (requires a transcoding save format)'
+                        : `Normalize this file's exposure to match the anchor on import`}
+                  >
+                    {file.normalizeToAnchor ? '⊖ Normalize' : '⊕ Normalize'}
+                  </button>
+                )}
+                {canPreviewAdjust && (
+                  <button
+                    type="button"
+                    onClick={() => setPreviewNormalized((v) => !v)}
+                    className={`text-[9px] font-mono px-1.5 py-0.5 rounded ${
+                      previewNormalized
+                        ? 'bg-sky-500/30 text-sky-300 hover:bg-sky-500/40'
+                        : 'text-white/80 bg-black/70 backdrop-blur-sm hover:bg-black/80 hover:text-sky-300'
+                    }`}
+                    title={previewNormalized
+                      ? `Previewing anchor match (${formatEVDelta(normalizedEvDelta)}). Hold Space for original`
+                      : `Preview the anchor-match correction (${formatEVDelta(normalizedEvDelta)}). Manual EV remains live.`}
+                  >
+                    {previewNormalized ? (holdOriginal ? 'Original' : 'Previewing Match') : 'Preview Match'}
+                  </button>
+                )}
+                {typeof file.reviewScore === 'number' && (
+                  <span
+                    className={`text-[9px] font-mono px-1.5 py-0.5 rounded ${
+                      file.reviewScore >= 70
+                        ? 'bg-yellow-500/30 text-yellow-300'
+                        : file.blurRisk === 'high'
+                          ? 'bg-red-500/30 text-red-300'
+                          : 'bg-black/55 text-white/90'
+                    }`}
+                    title={file.reviewReasons?.join(', ') || 'Smart review score'}
+                  >
+                    Score {file.reviewScore}
+                  </span>
+                )}
+              {file.visualGroupId && (
+                <span className="text-[9px] font-mono text-blue-300 bg-blue-500/30 px-1.5 py-0.5 rounded" title={file.visualGroupId}>
+                  Similar {file.visualGroupSize ?? 0}
+                </span>
+              )}
+                {file.faceGroupId && (
+                  <span className="text-[9px] font-mono text-violet-300 bg-violet-500/30 px-1.5 py-0.5 rounded" title={file.faceGroupId}>
+                    Face group {file.faceGroupSize ?? 0}
+                  </span>
+                )}
+                {file.faceCount ? (
+                  <span className="text-[9px] font-mono text-emerald-300 bg-emerald-500/30 px-1.5 py-0.5 rounded" title="Local face detection signal">
+                    Face {file.faceCount}
+                  </span>
+                ) : null}
+                {file.personCount ? (
+                  <span className="text-[9px] font-mono text-sky-300 bg-sky-500/30 px-1.5 py-0.5 rounded" title="ONNX person/body detection signal">
+                    Person {file.personCount}
+                  </span>
+                ) : null}
+                {typeof file.subjectSharpnessScore === 'number' && (
+                  <span className="text-[9px] font-mono text-yellow-300 bg-yellow-500/30 px-1.5 py-0.5 rounded" title={file.subjectReasons?.join(', ') || 'Subject focus score'}>
+                    Subject {file.subjectSharpnessScore}
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5">
+                {cameraName && (
+                  <span className="text-[9px] font-mono text-white bg-black/70 backdrop-blur-sm px-1.5 py-0.5 rounded pointer-events-none">
+                    {cameraName}
+                  </span>
+                )}
+                {(file.locationName || file.gps) && (
+                  <span
+                    className="text-[9px] font-mono text-white bg-black/70 backdrop-blur-sm px-1.5 py-0.5 rounded pointer-events-none"
+                    title={file.gps ? `${file.gps.latitude.toFixed(5)}, ${file.gps.longitude.toFixed(5)}${file.gps.altitude != null ? ` · ${Math.round(file.gps.altitude)} m` : ''}` : undefined}
+                  >
+                    {file.locationName
+                      ? `📍 ${file.locationName}`
+                      : `${file.gps!.latitude.toFixed(4)}, ${file.gps!.longitude.toFixed(4)}`}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       )}
 

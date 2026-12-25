@@ -3,7 +3,7 @@
 // mocked. Exercises: scan -> embedded RAW thumbnail extraction -> protocol
 // URL emission -> keptra-preview protocol handler -> JPEG bytes.
 import { describe, it, expect, vi, beforeAll } from 'vitest';
-import { mkdtempSync, writeFileSync, mkdirSync, statSync, utimesSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync, mkdirSync, statSync, utimesSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -237,6 +237,21 @@ describe('preview pipeline integration (real scanner + exifr + sharp)', () => {
     const body = Buffer.from(await response.arrayBuffer());
     expect(body[0]).toBe(0xff);
     expect(body[1]).toBe(0xd8);
+  });
+
+  it('serves untouched source pixels for 1:1 zoom and a separate card image', async () => {
+    const protocolHandler = protocolHandlers.get('keptra-preview')!;
+    const thumbUrl = String(rendererEvents.find((e) => e.channel === 'scan:thumbnail' && String(e.args[1]) === jpegPath)!.args[2]);
+    const fetchVariant = async (variant: string) => {
+      const response = await protocolHandler({ url: thumbUrl.replace('variant=thumb', `variant=${variant}`) });
+      expect(response.status).toBe(200);
+      return Buffer.from(await response.arrayBuffer());
+    };
+    expect((await fetchVariant('full')).equals(readFileSync(jpegPath))).toBe(true);
+    expect((await sharp(await fetchVariant('card')).metadata()).width).toBe(640);
+    const cached = readdirSync(path.join(tempDir, 'photo-importer-thumbs'));
+    expect(cached.some((name) => name.endsWith('_card.jpg'))).toBe(true);
+    expect(cached.filter((name) => name.includes('.tmp.'))).toEqual([]);
   });
 
   it('does not return or cache AI evidence when source bytes change while queued analysis runs', async () => {

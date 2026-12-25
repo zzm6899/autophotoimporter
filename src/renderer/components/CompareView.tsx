@@ -118,6 +118,8 @@ export function CompareView({
         const aiBadges = buildAiBadges(file);
         const aiReasons = buildAiReasons(file);
         const drawerOpen = drawerPath === file.path;
+        // The floating pick/reject toolbar sits over the bottom row.
+        const underToolbar = visible.length <= 2 || index >= 2;
         const isAiWinner = file.path === bestPath && visible.length > 1;
         const isQueued = queuedPathSet.has(file.path);
         const queueDisabled = isQueued || file.pick === 'rejected';
@@ -173,7 +175,7 @@ export function CompareView({
                 </span>
               ))}
             </div>
-            <div className="absolute left-2 right-2 bottom-2 flex items-center justify-between gap-2">
+            <div className={`absolute left-2 right-2 flex items-center justify-between gap-2 ${underToolbar ? 'bottom-14' : 'bottom-2'}`}>
               <span className="min-w-0 truncate text-[10px] font-mono text-white/85 bg-black/55 px-1.5 py-0.5 rounded">
                 {file.name}
               </span>
@@ -207,7 +209,7 @@ export function CompareView({
                 Why
               </button>
             </div>
-            <div className="absolute bottom-9 right-2 z-30 flex gap-1">
+            <div className={`absolute right-2 z-30 flex gap-1 ${underToolbar ? 'bottom-[5.25rem]' : 'bottom-9'}`}>
               {onPickWinner && (
                 <button
                   type="button"

@@ -1631,13 +1631,15 @@ function registerPreviewProtocol(): void {
         // Tens of megabytes per frame: do not let Chromium keep a copy.
         return new Response(body as Uint8Array<ArrayBuffer>, { headers: { ...headers, 'Cache-Control': 'no-store' } });
       }
-      const variant: 'preview' | 'detail' = variantParam === 'detail' ? 'detail' : 'preview';
+      const variant = variantParam === 'detail' || variantParam === 'card' ? variantParam : 'preview';
       // Cached on disk: serve immediately without taking a generation slot.
       const cachedPath = await peekPreviewFile(filePath, variant);
       if (cachedPath) {
         return new Response(new Uint8Array(await readFile(cachedPath)), { headers });
       }
-      const payload = await withPreviewSlot(variant, () => generatePreviewPayload(filePath, variant));
+      const payload = variant === 'card'
+        ? await withPreviewSlot('preview', () => generatePreviewPayload(filePath, variant), true)
+        : await withPreviewSlot(variant, () => generatePreviewPayload(filePath, variant));
       if (!payload) return new Response('Preview unavailable', { status: 404 });
       const body = payload.kind === 'buffer' ? payload.buffer : await readFile(payload.diskPath);
       return new Response(new Uint8Array(body), { headers });

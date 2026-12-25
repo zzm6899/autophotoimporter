@@ -281,6 +281,11 @@ function jpegOutput(quality: number): { quality: number; chromaSubsampling: '4:2
 const DIRECT_JPEG_EXTENSIONS = new Set(['.jpg', '.jpeg', '.jpe']);
 
 const THUMB_WIDTH = 320;
+// Large and HiDPI grid cards. Kept apart from the scan thumbnail, which stays
+// small because every frame needs one and detector-only AI reads it.
+const CARD_WIDTH = 720;
+const CARD_QUALITY = 82;
+type GeneratedVariant = 'preview' | 'detail' | 'card';
 const PREVIEW_WIDTH = 1920;
 const HIDPI_PREVIEW_WIDTH = 2560;
 // Camera "screen" JPEGs (~1620px) are already encoded and need no decode, so
@@ -1142,7 +1147,7 @@ async function cacheKeyFor(filePath: string): Promise<string> {
 
 async function previewCacheKeyFor(
   filePath: string,
-  variant: 'preview' | 'detail',
+  variant: GeneratedVariant,
   width: number,
   quality: number,
 ): Promise<string> {
@@ -1162,7 +1167,8 @@ export function getRawPreviewQualitySetting(): number {
   return rawPreviewQuality;
 }
 
-function previewVariantParams(variant: 'preview' | 'detail', isRaw: boolean): { width: number; quality: number; suffix: string } {
+function previewVariantParams(variant: GeneratedVariant, isRaw: boolean): { width: number; quality: number; suffix: string } {
+  if (variant === 'card') return { width: CARD_WIDTH, quality: CARD_QUALITY, suffix: 'card' };
   // The user/device-tier quality setting is a RAW preview setting. Applying it
   // to camera JPEGs added visible blocking (q55-70) to the main culling image.
   const quality = isRaw ? rawPreviewQuality : Math.max(PREVIEW_QUALITY, rawPreviewQuality);
@@ -1178,7 +1184,7 @@ function previewVariantParams(variant: 'preview' | 'detail', isRaw: boolean): { 
 // fast path serve cached previews without occupying a generation slot.
 export async function peekPreviewFile(
   filePath: string,
-  variant: 'preview' | 'detail' = 'preview',
+  variant: GeneratedVariant = 'preview',
 ): Promise<string | undefined> {
   const ext = path.extname(filePath).toLowerCase();
   if (!rawPreviewCacheEnabled && RAW_EXTENSIONS.has(ext)) return undefined;
@@ -1196,14 +1202,14 @@ export async function peekPreviewFile(
 
 export async function generatePreviewPayload(
   filePath: string,
-  variant: 'preview' | 'detail' = 'preview',
+  variant: GeneratedVariant = 'preview',
   urgent = false,
 ): Promise<PreviewPayload | undefined> {
   const ext = path.extname(filePath).toLowerCase();
   const isRawPreview = RAW_EXTENSIONS.has(ext);
   const cacheEnabled = rawPreviewCacheEnabled || !isRawPreview;
   const { width, quality, suffix } = previewVariantParams(variant, RAW_EXTENSIONS.has(ext));
-  const minLongEdge = variant === 'detail' ? width * 0.8 : RAW_DIRECT_PREVIEW_MIN_EDGE;
+  const minLongEdge = variant === 'detail' ? width * 0.8 : variant === 'card' ? width : RAW_DIRECT_PREVIEW_MIN_EDGE;
   const inflightKey = `${filePath}|${variant}|w${width}|q${quality}|${cacheEnabled ? 'cache' : 'nocache'}`;
   const existing = inflightPreviews.get(inflightKey);
   if (existing) return existing;
@@ -1228,6 +1234,17 @@ export async function generatePreviewPayload(
         } catch {
           if (isRawPreview) rawPreviewCacheCounters.misses++;
           // not cached
+        }
+      }
+
+      // A card is far cheaper to scale from a preview that already exists.
+      const previewFile = variant === 'card' ? await peekPreviewFile(filePath, 'preview') : undefined;
+      if (previewFile && cacheEnabled && getSharp()) {
+        try {
+          await platformResize(previewFile, outPath, width, quality, 15000, urgent);
+          return { kind: 'file', diskPath: outPath };
+        } catch {
+          // fall through to the source
         }
       }
 
