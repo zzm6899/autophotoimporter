@@ -1557,7 +1557,7 @@ app.get('/releases/:version', async (req, res) => {
     return res.status(404).send(htmlPage('Release Not Found', `
       <div class="panel" style="max-width:760px;margin:48px auto">
         <h1>Release not found</h1>
-        <p class="muted">No hosted release exists for version ${req.params.version}.</p>
+        <p class="muted">No hosted release exists for version ${escapeHtml(req.params.version)}.</p>
       </div>
     `));
   }
@@ -3656,7 +3656,7 @@ function licenseEmailHtml({ customerName, licenseKey, activationCode, expiresLab
   return `
     <div style="font-family:system-ui,sans-serif;max-width:560px;margin:0 auto;color:#1a1a1a">
       <h2 style="margin-bottom:4px">Your Keptra license</h2>
-      <p>Hi ${customerName},</p>
+      <p>Hi ${escapeHtml(customerName)},</p>
       <p>Thanks for trying Keptra. Here are your license details:</p>
       ${expiry}
       <p><strong>Activation code</strong> (easiest — paste this into Keptra → Settings → License):</p>
