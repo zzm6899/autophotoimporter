@@ -66,6 +66,7 @@ describe('photographer codes', () => {
       name: 'Zac Morgan',
     })).toBe('ZMO/Zac Morgan/ZMO_0001.JPG');
     expect(resolvePattern('{photographerCode}/{filename}', date, 'IMG_0001.JPG', '.jpg')).toBe('Unassigned/IMG_0001.JPG');
+    expect(resolvePattern('{YYYY}/{filename}', date, 'A$$AP $& 1.JPG', '.jpg')).toMatch(/\/A\$\$AP \$& 1\.JPG$/);
   });
 });
 

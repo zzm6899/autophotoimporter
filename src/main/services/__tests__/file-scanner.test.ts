@@ -110,6 +110,16 @@ describe('scanFiles', () => {
     expect(total).toBe(1);
   });
 
+  it('skips recycle bins and NAS thumbnail folders', async () => {
+    mockReaddir.mockImplementation((async (dir: string) => (dir === '/source'
+      ? [makeDirent('$RECYCLE.BIN', true, false), makeDirent('@eaDir', true, false), makeDirent('DCIM', true, false)]
+      : [makeDirent('photo.jpg', false, true)])) as any);
+    mockStat.mockResolvedValue({ size: 1000, mtimeMs: 1 } as any);
+
+    expect(await scanFiles('/source', onBatch, onThumbnail)).toBe(1);
+    expect(onBatch.mock.calls[0][0][0].path).toContain('DCIM');
+  });
+
   it('reports scan diagnostics for skipped and failed entries', async () => {
     const onDiagnostics = vi.fn();
     mockReaddir.mockResolvedValue([

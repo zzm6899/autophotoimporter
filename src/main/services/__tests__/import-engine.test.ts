@@ -5,6 +5,11 @@ import type { MediaFile, ImportConfig, ImportProgress, ImportResult, WatermarkCo
 vi.mock('node:fs/promises', () => ({
   copyFile: vi.fn(),
   mkdir: vi.fn(),
+  open: vi.fn(async () => ({
+    utimes: async () => undefined,
+    sync: async () => undefined,
+    close: async () => undefined,
+  })),
   readFile: vi.fn(),
   rename: vi.fn(),
   stat: vi.fn(),

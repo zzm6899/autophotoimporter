@@ -12,12 +12,18 @@ const MAC_VOLUMES_DIR = '/Volumes';
 const LINUX_MEDIA_DIRS = ['/media', '/run/media', '/mnt'];
 const DEBOUNCE_MS = 500;
 const WIN_POLL_MS = 2500;
+// Each full Windows listing starts powershell.exe (a process launch plus a
+// Defender scan). Probe drive letters in-process every tick and only list when
+// one changes, or this often to refresh labels and free space.
+const WIN_FULL_REFRESH_MS = 60_000;
+const DISKUTIL_TIMEOUT_MS = 10_000;
 
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 let fsWatcher: ReturnType<typeof watch> | null = null;
 let fsWatchers: ReturnType<typeof watch>[] = [];
 let winPollTimer: ReturnType<typeof setInterval> | null = null;
 let lastWinSignature = '';
+let winNetworkLetters = new Set<string>();
 let changeCallback: ((volumes: Volume[]) => void) | null = null;
 
 // --------------------------------------------------------------
@@ -50,7 +56,7 @@ export function parseDiskutilVolumeInfo(plist: string): Pick<Volume, 'isRemovabl
 
 async function getMacVolumeInfo(volumePath: string): Promise<Volume | null> {
   try {
-    const { stdout } = await execFileAsync('diskutil', ['info', '-plist', volumePath]);
+    const { stdout } = await execFileAsync('diskutil', ['info', '-plist', volumePath], { timeout: DISKUTIL_TIMEOUT_MS });
     const { isRemovable, isExternal, isNetwork, totalSize, freeSpace } = parseDiskutilVolumeInfo(stdout);
 
     if (isNetwork) return null;
@@ -93,11 +99,12 @@ async function listMacVolumes(): Promise<Volume[]> {
 // Uses PowerShell Get-CimInstance Win32_LogicalDisk.
 // DriveType: 2=Removable, 3=Fixed, 4=Network, 5=CD-ROM, 6=RAMDisk.
 // Properties: DeviceID ("E:"), VolumeName, Size, FreeSpace, DriveType.
-async function listWinVolumes(): Promise<Volume[]> {
+// Returns null when the query itself failed, which is not the same as "no drives".
+async function queryWinVolumes(): Promise<Volume[] | null> {
   try {
     const script =
       "Get-CimInstance Win32_LogicalDisk | " +
-      "Where-Object { $_.DriveType -eq 2 -or $_.DriveType -eq 3 } | " +
+      "Where-Object { $_.DriveType -eq 2 -or $_.DriveType -eq 3 -or $_.DriveType -eq 4 } | " +
       "Select-Object DeviceID,VolumeName,Size,FreeSpace,DriveType | " +
       "ConvertTo-Json -Compress";
 
@@ -114,7 +121,7 @@ async function listWinVolumes(): Promise<Volume[]> {
     try {
       parsed = JSON.parse(raw);
     } catch {
-      return [];
+      return null;
     }
     const rows: Array<{
       DeviceID?: string;
@@ -124,9 +131,13 @@ async function listWinVolumes(): Promise<Volume[]> {
       DriveType?: number;
     }> = Array.isArray(parsed) ? parsed : [parsed as Record<string, unknown>];
 
+    winNetworkLetters = new Set(rows
+      .filter((row) => row.DriveType === 4 && row.DeviceID)
+      .map((row) => String(row.DeviceID)[0].toUpperCase()));
+
     const volumes: Volume[] = [];
     for (const row of rows) {
-      if (!row.DeviceID) continue;
+      if (!row.DeviceID || row.DriveType === 4) continue;
       const driveLetter = row.DeviceID.endsWith('\\') ? row.DeviceID : `${row.DeviceID}\\`;
 
       // Skip drives that aren't actually mounted (e.g. empty card reader slot)
@@ -160,13 +171,34 @@ async function listWinVolumes(): Promise<Volume[]> {
     }
     return volumes;
   } catch {
-    return [];
+    return null;
   }
 }
 
 // Cheap signature so the poll only fires callback on real changes.
 function winSignature(vols: Volume[]): string {
   return vols.map((v) => `${v.path}|${v.totalSize}|${v.freeSpace}|${v.hasDcim ? 1 : 0}`).join(';');
+}
+
+/**
+ * In-process fingerprint of the mounted local drives. The root's `dev` is the
+ * volume serial number on Windows, so swapping cards in the same reader shows
+ * up even though the letter stays. Mapped network letters are left out: a
+ * disconnected share can block a filesystem thread for many seconds.
+ */
+async function probeWinDrives(): Promise<string> {
+  const letters = Array.from({ length: 23 }, (_, index) => String.fromCharCode(68 + index)) // D-Z
+    .filter((letter) => !winNetworkLetters.has(letter));
+  const found = await Promise.all(letters.map(async (letter) => {
+    try {
+      const root = await stat(`${letter}:\\`);
+      const hasDcim = await stat(`${letter}:\\DCIM`).then(() => 1, () => 0);
+      return `${letter}:${root.dev}:${hasDcim}`;
+    } catch {
+      return '';
+    }
+  }));
+  return found.filter(Boolean).join('|');
 }
 
 // --------------------------------------------------------------
@@ -235,7 +267,7 @@ async function detectDcim(volumePath: string): Promise<boolean> {
 
 export async function listVolumes(): Promise<Volume[]> {
   if (process.platform === 'darwin') return listMacVolumes();
-  if (process.platform === 'win32') return listWinVolumes();
+  if (process.platform === 'win32') return (await queryWinVolumes()) ?? [];
   return listLinuxVolumes();
 }
 
@@ -255,13 +287,30 @@ export function startWatching(onChange: (volumes: Volume[]) => void): void {
   }
 
   if (process.platform === 'win32') {
-    // Windows has no /Volumes-style dir to fs.watch — poll via PowerShell.
+    // Windows has no /Volumes-style dir to fs.watch — poll drive letters.
+    let ticking = false;
+    let lastProbe: string | null = null;
+    let lastFullListAt = 0;
     const tick = async () => {
-      const vols = await listVolumes();
-      const sig = winSignature(vols);
-      if (sig !== lastWinSignature) {
-        lastWinSignature = sig;
-        changeCallback?.(vols);
+      if (ticking) return; // a slow listing must not stack up more processes
+      ticking = true;
+      try {
+        // Until the first listing we don't know which letters are network shares.
+        const probe = lastFullListAt === 0 ? null : await probeWinDrives();
+        if (probe !== null && probe === lastProbe && Date.now() - lastFullListAt < WIN_FULL_REFRESH_MS) return;
+        const vols = await queryWinVolumes();
+        // A timed-out query must not look like every card being pulled: the next
+        // good one would then "insert" them all and start auto-import again.
+        if (!vols) return;
+        lastFullListAt = Date.now();
+        lastProbe = probe ?? await probeWinDrives();
+        const sig = winSignature(vols);
+        if (sig !== lastWinSignature) {
+          lastWinSignature = sig;
+          changeCallback?.(vols);
+        }
+      } finally {
+        ticking = false;
       }
     };
     void tick();

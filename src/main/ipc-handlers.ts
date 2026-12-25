@@ -1,3 +1,4 @@
+import './services/io-threads'; // first: sizes libuv's pool before anything uses it
 import { ipcMain, dialog, shell, app, BrowserWindow, autoUpdater, protocol } from 'electron';
 import { readFile, writeFile, mkdir, open, rm, rename, statfs, readdir, stat, copyFile, chmod } from 'node:fs/promises';
 import { execFile, spawn } from 'node:child_process';
@@ -8,6 +9,7 @@ import { configurePoseAnalysis, poseModelAvailable } from './services/pose-engin
 import type { ImportConfig, ImportResult, ImportBenchmarkQuery, ImportBenchmarkResult, AppSettings, MediaFile, FtpConfig, FtpSyncStatus, Volume, UpdateState, ImportLedger, ImportHealthSummary, MacFirstRunDoctor, AppDiagnosticsSnapshot, UpdateRepairResult, AppSession, AppSessionSummary, WatchFolder, CatalogBrowserQuery, CatalogFaceSearchQuery, ScanDiagnostics, SessionFileRegistrationRequest, SessionFileRegistrationResult, SessionRestoreAbortRequest, SessionRestoreAbortResult, SessionRestorePage, SessionRestorePageRequest } from '../shared/types';
 import { getSessionDeltaDescriptor, hasSessionDeltaField, MAX_SESSION_FILE_COUNT } from '../shared/session-delta';
 import { stripLocalFaceAndSubjectData } from '../shared/face-data';
+import { psQuote } from './services/powershell-quote';
 import { listVolumes, startWatching, stopWatching } from './services/volume-watcher';
 import { scanFiles, cancelScan, drainFileScannerBackground, pauseScan, resumeScan, type FileScanDiagnostics } from './services/file-scanner';
 import { importFiles, cancelImport, planImportFiles } from './services/import-engine';
@@ -753,6 +755,7 @@ const UPDATE_ALLOWED_HOSTS = new Set([
   'github.com',
   'objects.githubusercontent.com',
   'github-releases.githubusercontent.com',
+  'release-assets.githubusercontent.com',
 ]);
 const UPDATE_ALLOWED_SCHEMES = new Set(['https:']);
 const UPDATE_DIAGNOSTIC_ENDPOINTS: AppDiagnosticsSnapshot['endpoints'] = [
@@ -2380,6 +2383,12 @@ async function downloadInstallerAsset(downloadUrl: string, versionLabel: string)
   }
   const fallbackName = `Keptra-${versionLabel}${installerExtensionForPlatform(currentUrl)}`;
   const fileName = sanitizeDownloadName(fileNameFromHeader || path.basename(new URL(currentUrl).pathname) || fallbackName);
+  if (process.platform === 'darwin' && process.arch === 'x64' && /arm64/i.test(fileName)) {
+    // The hosted feed carries one Mac DMG, and an Apple Silicon build cannot
+    // launch on an Intel Mac. Say so instead of handing over a dead installer.
+    await response.body.cancel().catch(() => undefined);
+    throw new Error('This download is for Apple Silicon Macs. Get the Intel (x64) build from the Keptra releases page.');
+  }
   const targetPath = path.join(updatesDir, fileName);
   const tempPath = `${targetPath}.partial`;
   const totalBytes = Number(response.headers.get('content-length') || 0);
@@ -2413,7 +2422,14 @@ async function downloadInstallerAsset(downloadUrl: string, versionLabel: string)
     throw error;
   }
 
+  // Flush before the rename: a power cut must not leave a truncated installer
+  // under its final name.
+  await file.sync().catch(() => undefined);
   await file.close();
+  if (writtenBytes === 0 || (totalBytes > 0 && !response.headers.get('content-encoding') && writtenBytes !== totalBytes)) {
+    await rm(tempPath, { force: true });
+    throw new Error('The update download was incomplete. Try again in a moment.');
+  }
   await rm(targetPath, { force: true });
   await rename(tempPath, targetPath);
   return targetPath;
@@ -2436,26 +2452,42 @@ async function launchDownloadedInstaller(installerPath: string) {
   }
 }
 
+/** diskutil only ejects a mount point, but people import from CARD/DCIM/100CANON. */
+export function macVolumeRoot(sourcePath: string): string {
+  const match = /^\/Volumes\/[^/]+/.exec(path.posix.normalize(sourcePath));
+  return match ? match[0] : sourcePath;
+}
+
 // Attempt to eject the given volume. Best-effort — returns ok=false if the
 // platform tool doesn't know about the path, or if the volume is busy.
 async function ejectVolume(volumePath: string): Promise<{ ok: boolean; error?: string }> {
+  if (!path.isAbsolute(volumePath)) return { ok: false, error: 'Volume path must be absolute.' };
   try {
     if (process.platform === 'darwin') {
-      await execFileAsync('diskutil', ['eject', volumePath], { timeout: 15000 });
+      await execFileAsync('diskutil', ['eject', macVolumeRoot(volumePath)], { timeout: 15000 });
       return { ok: true };
     }
     if (process.platform === 'win32') {
       // PowerShell via Shell.Application verb — works on most removable drives.
+      // InvokeVerb is asynchronous and dies with the process, so stay alive
+      // until the drive is gone and never call a card safe to pull before then.
       const parsed = path.parse(path.resolve(volumePath));
       const drive = parsed.root || volumePath;
       const script = `
+        $drive = ${psQuote(drive)}
         $sa = New-Object -comObject Shell.Application
-        $drv = $sa.Namespace(17).ParseName('${drive.replace(/'/g, "''")}')
-        if ($drv) { $drv.InvokeVerb('Eject') } else { throw 'Drive not found' }
+        $drv = $sa.Namespace(17).ParseName($drive)
+        if (-not $drv) { throw 'Drive not found' }
+        $drv.InvokeVerb('Eject')
+        for ($i = 0; $i -lt 40; $i++) {
+          Start-Sleep -Milliseconds 250
+          if (-not (Test-Path -LiteralPath $drive)) { exit 0 }
+        }
+        throw 'Windows has not released the drive. Close anything using it, then eject it from Explorer.'
       `.trim();
       await execFileAsync('powershell.exe',
         ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
-        { timeout: 15000, windowsHide: true });
+        { timeout: 20000, windowsHide: true });
       return { ok: true };
     }
     // Linux
@@ -2612,10 +2644,18 @@ export function registerIpcHandlers(): void {
   // Watch for mounts. On volume change, diff against the known set to find
   // "new" volumes — a freshly inserted card — and route through the auto-
   // import pipeline when the setting is enabled.
+  let volumesSeeded = false;
   startWatching((volumes) => {
     sendToRenderer(IPC.VOLUMES_CHANGED, volumes);
 
     const currentPaths = new Set(volumes.map((v) => v.path));
+    if (!volumesSeeded) {
+      // The Windows watcher reports once at startup, and that can beat the seed
+      // below. Cards already mounted at launch were not just inserted.
+      volumesSeeded = true;
+      knownVolumePaths = currentPaths;
+      return;
+    }
     const newlyInserted = volumes.filter((v) => !knownVolumePaths.has(v.path));
     knownVolumePaths = currentPaths;
 
@@ -2630,12 +2670,11 @@ export function registerIpcHandlers(): void {
   // Seed the "known volumes" set so the first listing on app launch doesn't
   // fire a flood of "new device" events for already-mounted drives.
   void Promise.resolve(listVolumes()).then((vols) => {
-    if (Array.isArray(vols)) {
+    if (Array.isArray(vols) && !volumesSeeded) {
+      volumesSeeded = true;
       knownVolumePaths = new Set(vols.map((v) => v.path));
     }
-  }).catch(() => {
-    knownVolumePaths = new Set();
-  });
+  }).catch(() => undefined);
 
   void loadSettings().then((settings) => {
     watchFolderManager?.update(settings.watchFolders ?? []);
