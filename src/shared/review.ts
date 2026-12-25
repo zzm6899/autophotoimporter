@@ -2274,7 +2274,7 @@ function collapseShotPairs(files: MediaFile[]): { leaders: MediaFile[]; follower
 }
 
 /** True only when two solo portraits clearly show different people. */
-function isDifferentPerson(a: MediaFile, b: MediaFile): boolean {
+export function isDifferentPerson(a: MediaFile, b: MediaFile): boolean {
   if (!a.faceEmbedding || !b.faceEmbedding) return false;
   if (prominentFaceCount(a) !== 1 || prominentFaceCount(b) !== 1) return false;
   if (a.faceGroupId && a.faceGroupId === b.faceGroupId) return false;

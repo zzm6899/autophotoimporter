@@ -4,7 +4,8 @@ import type { Volume, MediaFile, ImportProgress, ImportResult, SaveFormat, Sourc
 import { FOLDER_PRESETS, DEFAULT_KEYBINDS, DEFAULT_METADATA_EXPORT, DEFAULT_VIEW_OVERLAY_PREFERENCES } from '../../shared/types';
 import { groupBursts } from '../../shared/burst';
 import { clampStops, normalizeExposureStops } from '../../shared/exposure';
-import { FACE_GROUP_EMBEDDING_THRESHOLD, assignSceneBuckets, autoCullGroup, bestInGroup, clearEmbeddingCache, configureReviewProfile, groupByFaceSimilarity, groupByVisualHash, humanMomentQuality, isAutoCullBulkDecisionEligible, isUsablyFocused, rankBestShots, scoreReview, selectKeepersToTarget } from '../../shared/review';
+import { FACE_GROUP_EMBEDDING_THRESHOLD, assignSceneBuckets, autoCullGroup, clearEmbeddingCache, configureReviewProfile, groupByFaceSimilarity, groupByVisualHash, humanMomentQuality, isDifferentPerson, isAutoCullBulkDecisionEligible, isUsablyFocused, rankBestShots, scoreReview, selectKeepersToTarget } from '../../shared/review';
+import { findRawJpegPartners, splitBurstByScene } from '../../shared/shot-groups';
 import { isPathInsideSourceRoot } from '../utils/sourcePath';
 import { appendCatalogueFiles, applyIndexedCatalogueMapUpdates, applyIndexedCatalogueUpdates, getCataloguePathIndex, inheritCataloguePathIndex } from '../utils/catalogueDelta';
 import { markSessionCheckpointRequired, markSessionPathsChanged, resetSessionChangeJournal, stageRestoredSessionBaseline } from '../utils/sessionChangeJournal';
@@ -625,12 +626,16 @@ function sameWhiteBalanceAdjustment(
   return a?.temperature === b?.temperature && a?.tint === b?.tint;
 }
 
-function collectReviewGroups(files: MediaFile[]): Map<string, MediaFile[]> {
-  const groups = new Map<string, MediaFile[]>();
+/**
+ * Frames that may compete with each other. One long burst often runs across
+ * several subjects, so it is split wherever the scene or person changes.
+ */
+export function collectReviewGroups(files: MediaFile[]): Map<string, MediaFile[]> {
+  const collected = new Map<string, MediaFile[]>();
   const addToGroup = (id: string, file: MediaFile) => {
-    const group = groups.get(id);
+    const group = collected.get(id);
     if (group) group.push(file);
-    else groups.set(id, [file]);
+    else collected.set(id, [file]);
   };
 
   for (const f of files) {
@@ -640,6 +645,11 @@ function collectReviewGroups(files: MediaFile[]): Map<string, MediaFile[]> {
     if (f.visualGroupId && f.visualGroupSize && f.visualGroupSize > 1) {
       addToGroup(`visual:${f.visualGroupId}`, f);
     }
+  }
+  const groups = new Map<string, MediaFile[]>();
+  for (const [id, group] of collected) {
+    const scenes = id.startsWith('burst:') && group.length > 1 ? splitBurstByScene(group, isDifferentPerson) : [group];
+    scenes.forEach((scene, index) => groups.set(index === 0 ? id : `${id}#${index + 1}`, scene));
   }
   return groups;
 }
@@ -666,6 +676,17 @@ export function queueBestPaths(
   const automaticEligible = (file: MediaFile) =>
     file.pick === 'selected' || file.isProtected || (file.rating ?? 0) > 0 ||
     (isAutoCullBulkDecisionEligible(file, eventMode) && isUsablyFocused(file));
+  const partners = findRawJpegPartners(eligible);
+  // Both halves of a RAW+JPEG pair are one shot and must not fill two quota slots.
+  const distinctShots = (ranked: MediaFile[]): MediaFile[] => {
+    const seen = new Set<string>();
+    return ranked.filter((file) => {
+      const partner = partners.get(file.path);
+      if (partner && seen.has(partner.path)) return false;
+      seen.add(file.path);
+      return true;
+    });
+  };
   const groups = collectReviewGroups(eligible);
   const groupedPaths = new Set<string>();
   const queued = new Set<string>();
@@ -689,7 +710,7 @@ export function queueBestPaths(
     }
 
     const quota = options.keeperQuota ?? 'best-1';
-    const autoCandidates = ranked.filter(automaticEligible);
+    const autoCandidates = distinctShots(ranked.filter(automaticEligible));
     if (quota === 'top-2') {
       for (const file of autoCandidates.slice(0, 2)) queued.add(file.path);
     } else if (quota === 'smile-and-sharp') {
@@ -714,6 +735,12 @@ export function queueBestPaths(
     if (!groupedPaths.has(f.path) && automaticEligible(f)) {
       queued.add(f.path);
     }
+  }
+
+  // `eligible` already excludes manual rejects and skipped duplicates.
+  for (const path of [...queued]) {
+    const partner = partners.get(path);
+    if (partner) queued.add(partner.path);
   }
 
   return eligible.filter((f) => queued.has(f.path)).map((f) => f.path);
