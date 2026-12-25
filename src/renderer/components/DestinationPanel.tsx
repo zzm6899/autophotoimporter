@@ -1,5 +1,5 @@
 import { useMemo, useEffect, useState } from 'react';
-import { useAppState, useAppDispatch, useMergedFiles } from '../context/ImportContext';
+import { useAppState, useAppDispatch, useSettledFiles } from '../context/ImportContext';
 import { useImport } from '../hooks/useImport';
 import { ImportResumeView } from './ImportResumeView';
 import { DestinationPreview } from './import/DestinationPreview';
@@ -9,7 +9,7 @@ import { DEFAULT_METADATA_EXPORT, EVENT_MODE_PRESETS, FOLDER_PRESETS, eventModeK
 import { formatSize } from '../utils/formatters';
 import { summarizeImportScopePriority } from '../utils/importScopeSummary';
 import { formatWhiteBalanceKelvin, kelvinToWhiteBalanceTemperature, WHITE_BALANCE_MAX_KELVIN, WHITE_BALANCE_MIN_KELVIN, whiteBalanceTemperatureToKelvin } from '../../shared/exposure';
-import { getSecondPassReasons, needsSecondPass } from '../../shared/review-lane';
+import { getSecondPassReasons } from '../../shared/review-lane';
 import { isAutoCullBulkDecisionEligible, selectKeepersToTarget } from '../../shared/review';
 import { useBulkAiPreview, type BulkAiDecisionItem } from '../context/BulkAiPreviewContext';
 
@@ -176,7 +176,9 @@ export function DestinationPanel() {
     licenseStatus,
     experienceMode,
   } = useAppState();
-  const files = useMergedFiles();
+  // Summary data only: the Import button resolves its own file set from live
+  // state in useImport, and any click or Enter brings this snapshot up to date.
+  const files = useSettledFiles();
   const dispatch = useAppDispatch();
   const { openBulkAiPreview } = useBulkAiPreview();
   const { startImport } = useImport();
@@ -420,19 +422,21 @@ export function DestinationPanel() {
   };
 
   const fileStats = useMemo(() => {
+    let photoCount = 0;
     let duplicateCount = 0;
     let pickedCount = 0;
     let rejectedCount = 0;
     let protectedCount = 0;
     let adjustedCount = 0;
     for (const file of files) {
+      if (file.type === 'photo') photoCount++;
       if (file.duplicate) duplicateCount++;
       if (file.pick === 'selected') pickedCount++;
       if (file.pick === 'rejected') rejectedCount++;
       if (file.isProtected) protectedCount++;
       if (file.normalizeToAnchor || file.exposureAdjustmentStops) adjustedCount++;
     }
-    return { duplicateCount, pickedCount, rejectedCount, protectedCount, adjustedCount };
+    return { photoCount, duplicateCount, pickedCount, rejectedCount, protectedCount, adjustedCount };
   }, [files]);
   const { duplicateCount, pickedCount, rejectedCount, protectedCount, adjustedCount } = fileStats;
   const wbTemperature = whiteBalanceTemperature ?? 0;
@@ -547,34 +551,45 @@ export function DestinationPanel() {
   const ftpReady = !effectiveFtpDestEnabled || (!!ftpDestConfig.host && !!ftpDestConfig.remotePath);
   const licenseValid = !!licenseStatus?.valid;
   const canImport = licenseValid && selectedSource && destination && ftpReady && importFiles.length > 0 && phase === 'ready';
-  const totalSize = importFiles.reduce((sum, f) => sum + f.size, 0);
-  const allScannedTotalSize = allScannedImportFiles.reduce((sum, f) => sum + f.size, 0);
-  const allScannedRejectedCount = allScannedImportFiles.filter((file) => file.pick === 'rejected').length;
+  // This panel re-renders on every focus change, so catalogue walks are memoised.
+  const { allScannedTotalSize, allScannedRejectedCount } = useMemo(() => {
+    let bytes = 0;
+    let rejected = 0;
+    for (const file of allScannedImportFiles) {
+      bytes += file.size;
+      if (file.pick === 'rejected') rejected++;
+    }
+    return { allScannedTotalSize: bytes, allScannedRejectedCount: rejected };
+  }, [allScannedImportFiles]);
+  const { totalSize, exposureEditCount, queuedRejectedCount, lowConfidenceCount, sceneLabels, locationCount } = useMemo(() => {
+    const queued = new Set(queuedPaths);
+    const scenes = new Set<string>();
+    const locations = new Set<string>();
+    const summary = { totalSize: 0, exposureEditCount: 0, queuedRejectedCount: 0, lowConfidenceCount: 0 };
+    for (const file of importFiles) {
+      summary.totalSize += file.size;
+      if (file.normalizeToAnchor || file.exposureAdjustmentStops) summary.exposureEditCount++;
+      if (file.pick === 'rejected') summary.queuedRejectedCount++;
+      if (
+        file.type === 'photo' &&
+        (file.pick === 'selected' || queued.has(file.path)) &&
+        (file.blurRisk === 'high' || typeof file.reviewScore !== 'number' || file.reviewScore < 58)
+      ) summary.lowConfidenceCount++;
+      if (file.sceneBucket && isMeaningfulSceneLabel(file.sceneBucket)) scenes.add(file.sceneBucket);
+      if (file.locationName) locations.add(file.locationName);
+    }
+    return { ...summary, sceneLabels: [...scenes].sort(), locationCount: locations.size };
+  }, [importFiles, queuedPaths]);
   const importScopeIsSubset = allScannedImportFiles.length > importFiles.length || allScannedTotalSize > totalSize;
   const importScopePriorityNotice = summarizeImportScopePriority({
     selectedPathCount: selectedPaths.length,
     queuedPathCount: queuedPaths.length,
     importingCount: importFiles.length,
   });
-  const exposureEditCount = importFiles.filter((f) => f.normalizeToAnchor || f.exposureAdjustmentStops).length;
-  const queuedRejectedCount = importFiles.filter((f) => f.pick === 'rejected').length;
-  const lowConfidenceCount = importFiles.filter((f) =>
-    f.type === 'photo' &&
-    (f.pick === 'selected' || queuedPaths.includes(f.path)) &&
-    (
-      f.blurRisk === 'high' ||
-      (typeof f.reviewScore === 'number' && f.reviewScore < 58) ||
-      typeof f.reviewScore !== 'number'
-    ),
-  ).length;
-  const sceneLabels = [...new Set(importFiles
-    .map((f) => f.sceneBucket)
-    .filter(isMeaningfulSceneLabel) as string[])].sort();
   const sceneCount = sceneLabels.length;
   const sceneSummary = sceneLabels.length <= 2
     ? sceneLabels.join(', ')
     : `${sceneLabels.slice(0, 2).join(', ')} +${sceneLabels.length - 2}`;
-  const locationCount = new Set(importFiles.map((f) => f.locationName).filter(Boolean)).size;
   const metadataCount = metadataKeywords.split(/[\n,;]+/).map((value) => value.trim()).filter(Boolean).length;
   const activeEventMode = EVENT_MODE_PRESETS[eventMode] ?? EVENT_MODE_PRESETS.general;
   const activeEventKeywords = eventModeKeywords(eventMode);
@@ -726,16 +741,19 @@ export function DestinationPanel() {
         ? 'Picks'
         : 'Files';
 
-  const secondPassFiles = files.filter(needsSecondPass);
-  const secondPassPaths = secondPassFiles.map((file) => file.path);
-  const secondPassReasonCounts = secondPassFiles.reduce((counts, file) => {
-    for (const reason of getSecondPassReasons(file)) {
-      counts[reason] = (counts[reason] ?? 0) + 1;
+  const { secondPassFiles, secondPassReasonCounts } = useMemo(() => {
+    const pending: typeof files = [];
+    const counts: Record<string, number> = {};
+    for (const file of files) {
+      const reasons = getSecondPassReasons(file);
+      if (reasons.length === 0) continue;
+      pending.push(file);
+      for (const reason of reasons) counts[reason] = (counts[reason] ?? 0) + 1;
     }
-    return counts;
-  }, {} as Record<string, number>);
+    return { secondPassFiles: pending, secondPassReasonCounts: counts };
+  }, [files]);
   const resolveSecondPass = (pick: 'selected' | 'rejected') => {
-    if (secondPassPaths.length === 0) return;
+    if (secondPassFiles.length === 0) return;
     const protectedFiles = pick === 'rejected'
       ? secondPassFiles.filter((file) => file.isProtected || (file.rating ?? 0) > 0 || file.pick === 'selected')
       : [];
@@ -1084,7 +1102,7 @@ export function DestinationPanel() {
       )}
 
       {outputMode === 'import' && (() => {
-        const photoCount = files.reduce((n, f) => n + (f.type === 'photo' ? 1 : 0), 0);
+        const { photoCount } = fileStats;
         const safeTarget = Math.max(1, Math.min(cullTarget || 1, photoCount || 1));
         const runCull = () => {
           if (photoCount === 0) return;

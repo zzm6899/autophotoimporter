@@ -2,7 +2,7 @@ import { useMemo, useEffect, useCallback, useRef, useState, useDeferredValue } f
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { AlertTriangle, ClipboardCheck, Copy, Download, Eye, Gauge, ListChecks, MoreHorizontal, Pause, Play, RefreshCw, ShieldCheck, Sparkles, Trash2, Users, Wand2 } from 'lucide-react';
 // Main grid / single / split view orchestrator.
-import { queueBestPaths, useAppState, useAppDispatch, useMergedFiles, useReviewScoreOverlay } from '../context/ImportContext';
+import { collectReviewGroups, queueBestPaths, useAppState, useAppDispatch, useMergedFiles, useReviewScoreOverlay, useSettledFiles } from '../context/ImportContext';
 import type { FilterMode } from '../context/ImportContext';
 import { useFileScanner } from '../hooks/useFileScanner';
 import { useImport } from '../hooks/useImport';
@@ -17,9 +17,12 @@ import { BestOfSelectionPanel, rankBestOfSelection } from './BestOfSelectionPane
 import { REVIEW_COMMAND_EVENT } from './CommandPalette';
 import { ActionButton, ToolbarGroup } from './ui';
 import { applyCanvasSafeCrossOrigin, getCachedPreview, getPreviewCacheStats, setBackgroundPreviewPaused, warmPreviews } from '../utils/previewCache';
+import { controlOwnsKey, isAltChord, isForeignChord, isMacPlatform, isModalOpen, isRemappedAwayKey, isRepeatableCullKey, matchesKeybind, MOD_LABEL } from '../utils/cullingKeys';
+import { getCataloguePathIndex } from '../utils/catalogueDelta';
 import { getSourceFolderLabel, isPathInsideSourceRoot } from '../utils/sourcePath';
 import { clampStops, getEffectiveExposureStops, getNormalizedExposureStops, normalizeExposureStops } from '../../shared/exposure';
 import { buildAutoCullProposal, cosineSimilarity, deserializeEmbedding, FACE_GROUP_EMBEDDING_THRESHOLD, faceSignalConfidence, focusQuality, hasCullingAnalysis, humanMomentQuality, isAutoCullBulkDecisionEligible, isUsablyFocused, type FaceIdentityGroup } from '../../shared/review';
+import { findRawJpegPartners } from '../../shared/shot-groups';
 import { needsSecondPass } from '../../shared/review-lane';
 import { useFaceIdentityWorker } from '../hooks/useFaceIdentityWorker';
 import { analyzeSceneFromImage } from '../utils/sceneAnalysis';
@@ -442,6 +445,25 @@ function mediaDateSortMs(file: MediaFile): number {
   return ms;
 }
 
+const nameCollator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
+
+/**
+ * Catalogue positions in display order. Ties fall back to capture time, burst
+ * sequence, then discovery order, so multi-folder shoots stay predictable.
+ */
+export function sortedCataloguePositions(
+  files: readonly MediaFile[],
+  order: 'capture-asc' | 'capture-desc' | 'name-asc',
+): number[] {
+  const times = files.map(mediaDateSortMs);
+  const direction = order === 'capture-desc' ? -1 : 1;
+  return files.map((_, position) => position).sort((a, b) =>
+    (order === 'name-asc' ? nameCollator.compare(files[a].name, files[b].name) : 0) ||
+    (times[a] - times[b]) * direction ||
+    (files[a].burstIndex ?? 0) - (files[b].burstIndex ?? 0) ||
+    a - b);
+}
+
 function mediaSearchText(file: MediaFile): string {
   const fingerprint = [
     file.name,
@@ -533,6 +555,30 @@ export function reconcileOptionalReviewFeatureAvailability(
   return next;
 }
 
+function isManualKeeper(file: MediaFile): boolean {
+  return file.pick !== 'rejected' && (!!file.isProtected || (file.rating ?? 0) > 0 || file.pick === 'selected');
+}
+
+/**
+ * Photos a "keep this one, reject the rest" decision must not reject: the
+ * winner, everything the photographer already chose, and the other half of
+ * each of those RAW+JPEG pairs. An explicit manual reject still wins.
+ */
+export function comparisonKeepPaths(files: MediaFile[], winnerPath: string): Set<string> {
+  const keep = new Set(files
+    .filter((file) => file.path === winnerPath || isManualKeeper(file))
+    .map((file) => file.path));
+  return withPairPartners(files, keep);
+}
+
+export function withPairPartners(files: MediaFile[], keep: ReadonlySet<string>): Set<string> {
+  const result = new Set(keep);
+  for (const [path, partner] of findRawJpegPartners(files)) {
+    if (keep.has(path) && partner.pick !== 'rejected') result.add(partner.path);
+  }
+  return result;
+}
+
 export function bestOfAutomaticDecision(
   files: MediaFile[],
   eventMode: EventMode,
@@ -616,18 +662,27 @@ function faceMatchFingerprint(files: MediaFile[], enabled: boolean): string {
   return `${count}:${(hash >>> 0).toString(36)}`;
 }
 
-function normalizeFaceEngineBoxes(boxes: Array<{ x: number; y: number; width: number; height: number; score?: number; eyeScore?: number; eyeSharpness?: number }> | undefined): MediaFaceBox[] {
+/** Copies the engine's face evidence, dropping empty boxes and malformed eye verdicts. */
+export function normalizeFaceEngineBoxes(boxes: ReadonlyArray<MediaFaceBox> | undefined): MediaFaceBox[] {
   return (boxes ?? [])
     .filter((box) => box.width > 0 && box.height > 0)
-    .map((box) => ({
-      x: box.x,
-      y: box.y,
-      width: box.width,
-      height: box.height,
-      score: box.score,
-      eyeScore: box.eyeScore,
-      eyeSharpness: box.eyeSharpness,
-    }));
+    .map((box) => {
+      const next: MediaFaceBox = {
+        x: box.x,
+        y: box.y,
+        width: box.width,
+        height: box.height,
+        score: box.score,
+        eyeScore: box.eyeScore,
+        eyeSharpness: box.eyeSharpness,
+      };
+      if (box.eyeState === 'open' || box.eyeState === 'closed' || box.eyeState === 'unknown') {
+        next.eyeState = box.eyeState;
+        const confidence = box.eyeOpenConfidence;
+        if (typeof confidence === 'number' && confidence >= 0 && confidence <= 1) next.eyeOpenConfidence = confidence;
+      }
+      return next;
+    });
 }
 
 function clampUnit(value: number): number {
@@ -730,13 +785,16 @@ function maxFaceSimilarityToSample(file: MediaFile | undefined, sampleEmbedding:
   return best;
 }
 
-function faceGroupSampleEmbedding(group: FaceIdentityGroup, filesByPath: Map<string, MediaFile>): Float32Array | null {
+/** Path lookup over the catalogue's shared index, so a pick never rebuilds a 20k-entry Map. */
+type MediaFileLookup = { get(path: string): MediaFile | undefined };
+
+function faceGroupSampleEmbedding(group: FaceIdentityGroup, filesByPath: MediaFileLookup): Float32Array | null {
   return faceEmbeddingAt(filesByPath.get(group.samplePath), group.sampleEmbeddingIndex);
 }
 
 function faceGroupRepresentativeEmbeddings(
   group: FaceIdentityGroup,
-  filesByPath: Map<string, MediaFile>,
+  filesByPath: MediaFileLookup,
   limit = FACE_SOFT_MERGE_REP_LIMIT,
 ): Float32Array[] {
   const reps: Float32Array[] = [];
@@ -769,7 +827,7 @@ function faceGroupBestSimilarityFromReps(aReps: Float32Array[], bReps: Float32Ar
 
 function chooseFaceGroupCover(
   groups: FaceIdentityGroup[],
-  filesByPath: Map<string, MediaFile>,
+  filesByPath: MediaFileLookup,
 ): { samplePath: string; sampleEmbeddingIndex: number; confidence: number } {
   let best = groups[0];
   let bestScore = -1;
@@ -791,7 +849,7 @@ function chooseFaceGroupCover(
 
 function coalesceNearbyFaceGroups(
   groups: FaceIdentityGroup[],
-  filesByPath: Map<string, MediaFile>,
+  filesByPath: MediaFileLookup,
   order: Map<string, number>,
   sensitivity: FaceGroupSensitivity,
 ): FaceIdentityGroup[] {
@@ -1167,7 +1225,7 @@ function FaceIdentityGallery({
   onBuildGroups,
 }: {
   groups: FaceIdentityGroup[];
-  filesByPath: Map<string, MediaFile>;
+  filesByPath: MediaFileLookup;
   sensitivity: FaceGroupSensitivity;
   selectedGroupIds: Set<string>;
   manualCorrectionCount: number;
@@ -2198,6 +2256,47 @@ async function visualHash(src: string): Promise<string> {
   return hex.padStart(16, '0');
 }
 
+/** Polls in its own leaf so the 750 ms refresh never re-renders the whole grid. */
+function PreviewCacheBadge() {
+  const [cacheStats, setCacheStats] = useState(getPreviewCacheStats);
+  useEffect(() => {
+    const id = window.setInterval(() => setCacheStats(getPreviewCacheStats()), 750);
+    return () => window.clearInterval(id);
+  }, []);
+  return (
+    <span
+      className="inline-flex shrink-0 items-center rounded-md border border-border bg-surface-raised px-2 py-1 text-[10px] text-text-faint"
+      title={`Preview cache: ${cacheStats.cached} cached, ${cacheStats.decoded} decoded, ${cacheStats.inflight} in-flight, ${cacheStats.queued} queued.`}
+    >
+      Cache {cacheStats.cached}
+    </span>
+  );
+}
+
+/**
+ * Where focus lands when the focused photo leaves the visible list (it was
+ * picked under "Unmarked", rated under "Unrated", hidden by a filter change…).
+ * Stay in place: the next surviving photo in the previous order, then the
+ * nearest one before it. Falls back to the first photo.
+ */
+export function nearestVisibleIndex(
+  previousPaths: readonly string[],
+  focusedPath: string,
+  visibleIndex: ReadonlyMap<string, number>,
+): number {
+  const from = previousPaths.indexOf(focusedPath);
+  if (from < 0) return 0;
+  for (let i = from + 1; i < previousPaths.length; i++) {
+    const index = visibleIndex.get(previousPaths[i]);
+    if (index !== undefined) return index;
+  }
+  for (let i = from - 1; i >= 0; i--) {
+    const index = visibleIndex.get(previousPaths[i]);
+    if (index !== undefined) return index;
+  }
+  return 0;
+}
+
 export function ThumbnailGrid() {
   const { phase, importRunning, selectedSource, scanError, focusedIndex, focusedPath, viewMode, filter, gridSortOrder, thumbnailSize, importFailedPaths, cullMode, collapsedBursts, exposureAnchorPath, exposureMaxStops, exposureAdjustmentStep, saveFormat, burstGrouping, normalizeExposure, selectedPaths, queuedPaths, selectionSets, scanPaused, fastKeeperMode, aiReviewEnabled, autoSpeedMode, superSpeedMode, faceConcurrency, gpuFaceAcceleration, reviewFaceAnalysis, reviewFaceMatching, reviewPersonDetection, reviewVisualDuplicates, keybinds, metadataKeywords, whiteBalanceTemperature, whiteBalanceTint, destination, activeScanId, skipDuplicates, licenseStatus, ftpDestEnabled, ftpDestConfig, experienceMode, eventMode, cullConfidence, groupPhotoEveryoneGood, keeperQuota } = useAppState();
   const isPro = experienceMode === 'pro';
@@ -2233,7 +2332,6 @@ export function ThumbnailGrid() {
   const [groupByFolder, setGroupByFolder] = useState(false);
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(new Set());
   const [showAdvancedTools, setShowAdvancedTools] = useState(false);
-  const [cacheStats, setCacheStats] = useState(getPreviewCacheStats());
   const [toolbarPos, setToolbarPos] = useState<{ x: number; y: number } | null>(null);
   const [reviewLoopTick, setReviewLoopTick] = useState(0);
   const [multiClickSelect, setMultiClickSelect] = useState(false);
@@ -2303,6 +2401,8 @@ export function ThumbnailGrid() {
   // race each other, ref resets cancel in-flight work, and the loop stalls after 1 image.
   const filesRef = useRef(files);
   const sortedFilesRef = useRef<typeof files>([]);
+  // Last visible order that contained the focused photo.
+  const focusOrderRef = useRef<typeof files>([]);
   const phaseRef = useRef(phase);
   const refreshDuplicates = useCallback(async () => {
     if (!destination || files.length === 0 || duplicateRefreshPending) return;
@@ -2345,20 +2445,24 @@ export function ThumbnailGrid() {
   const collapsedSet = useMemo(() => new Set(collapsedBursts), [collapsedBursts]);
   const queuedSet = useMemo(() => new Set(queuedPaths), [queuedPaths]);
   const importFailedSet = useMemo(() => new Set(importFailedPaths), [importFailedPaths]);
-  const totalPhotoCount = useMemo(() => files.filter((f) => f.type === 'photo').length, [files]);
-  const readyThumbnailCount = useMemo(
-    () => files.filter((f) => f.type === 'photo' && !!f.thumbnail).length,
-    [files],
-  );
-  const reviewWaitingForThumbnails = totalPhotoCount > 0 && readyThumbnailCount === 0;
-  const setsEqual = useCallback((a: Set<number>, b: Set<number>) => {
-    if (a.size !== b.size) return false;
-    for (const value of a) {
-      if (!b.has(value)) return false;
+  // Toolbar counts, filter menus and AI statistics each walk the catalogue.
+  // Read them from the settled snapshot so a pick, rating or arrow key paints
+  // first; anything that decides what gets marked or imported keeps reading
+  // `files`.
+  const settledFiles = useSettledFiles();
+  const { totalPhotoCount, readyThumbnailCount, thumbCount } = useMemo(() => {
+    let photos = 0;
+    let readyPhotos = 0;
+    let ready = 0;
+    for (const file of settledFiles) {
+      if (file.thumbnail) ready++;
+      if (file.type !== 'photo') continue;
+      photos++;
+      if (file.thumbnail) readyPhotos++;
     }
-    return true;
-  }, []);
-
+    return { totalPhotoCount: photos, readyThumbnailCount: readyPhotos, thumbCount: ready };
+  }, [settledFiles]);
+  const reviewWaitingForThumbnails = totalPhotoCount > 0 && readyThumbnailCount === 0;
   const pathArraysEqual = useCallback((a: string[], b: string[]) => {
     if (a.length !== b.length) return false;
     return a.every((value, index) => value === b[index]);
@@ -2380,39 +2484,34 @@ export function ThumbnailGrid() {
     includeFaceIdentitySingletons,
     shouldBuildFaceIdentityGroups,
   );
-  const filesByPath = useMemo(() => new Map(files.map((file) => [file.path, file])), [files]);
-  const captureOrderCacheRef = useRef<{
-    source: string | null;
-    paths: string[];
-  } | null>(null);
-  const captureOrderedFiles = useMemo(() => {
+  const filesByPath = useMemo<MediaFileLookup>(() => {
+    const index = getCataloguePathIndex(files);
+    return {
+      get: (path) => {
+        const position = index.get(path);
+        return position === undefined ? undefined : files[position];
+      },
+    };
+  }, [files]);
+  const orderCacheRef = useRef<{ index: ReadonlyMap<string, number>; order: string; positions: number[] } | null>(null);
+  const orderedFiles = useMemo(() => {
     // Discovery is streamed and capture metadata is still arriving during a
     // scan. Preserve discovery order until completion instead of re-sorting an
     // ever-growing million-row array for every batch.
-    if (phase === 'scanning') return files;
-    const cached = captureOrderCacheRef.current;
-    const canReuse = cached?.source === selectedSource &&
-      cached.paths.length === files.length &&
-      cached.paths.every((filePath) => filesByPath.has(filePath));
-    if (canReuse) {
-      return cached.paths
-        .map((filePath) => filesByPath.get(filePath))
-        .filter((file): file is MediaFile => !!file);
+    if (phase === 'scanning' && gridSortOrder === 'capture-asc') return files;
+    // Smart score changes as AI evidence arrives, so it is sorted after filtering.
+    if (gridSortOrder === 'score-desc') return files;
+    // Capture time and name never change for a catalogue whose path index is
+    // unchanged. Reuse the permutation instead of re-sorting on every pick.
+    const index = getCataloguePathIndex(files);
+    const cached = orderCacheRef.current;
+    if (phase !== 'scanning' && cached?.index === index && cached.order === gridSortOrder) {
+      return cached.positions.map((position) => files[position]);
     }
-    const ordered = files.map((file, index) => ({
-      file,
-      index,
-      time: mediaDateSortMs(file),
-      burstIndex: file.burstIndex ?? 0,
-    })).sort((a, b) =>
-      a.time - b.time || a.burstIndex - b.burstIndex || a.index - b.index,
-    ).map((entry) => entry.file);
-    captureOrderCacheRef.current = {
-      source: selectedSource,
-      paths: ordered.map((file) => file.path),
-    };
-    return ordered;
-  }, [files, filesByPath, phase, selectedSource]);
+    const positions = sortedCataloguePositions(files, gridSortOrder);
+    orderCacheRef.current = phase === 'scanning' ? null : { index, order: gridSortOrder, positions };
+    return positions.map((position) => files[position]);
+  }, [files, gridSortOrder, phase]);
   const displayFaceIdentityGroups = useMemo(() => {
     if (faceIdentityGroups.length === 0 && manualFaceGroups.length === 0) return [];
     const order = new Map(files.map((file, index) => [file.path, index]));
@@ -2525,9 +2624,7 @@ export function ThumbnailGrid() {
     if (files.length === 0) return [];
     if (filter === 'face-gallery') return [];
     const query = deferredSearchText.trim().toLowerCase();
-    const captureOrder = gridSortOrder === 'capture-asc';
-    const orderedSource = captureOrder ? captureOrderedFiles : files;
-    const filtered = orderedSource.filter((f) => {
+    const filtered = !query && filter === 'all' ? orderedFiles : orderedFiles.filter((f) => {
       if (query) {
         if (!mediaSearchText(f).includes(query)) return false;
       }
@@ -2584,24 +2681,12 @@ export function ThumbnailGrid() {
         default: return true;
       }
     });
-    const sorted = captureOrder
+    const sorted = gridSortOrder !== 'score-desc'
       ? filtered
-      : [...filtered].sort((a, b) => {
-      if (gridSortOrder === 'score-desc') {
-        const sa = a.reviewScore ?? 0;
-        const sb = b.reviewScore ?? 0;
-        if (sa !== sb) return sb - sa;
-      } else if (gridSortOrder === 'name-asc') {
-        const cmp = a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true });
-        if (cmp !== 0) return cmp;
-      }
-
-      const ta = mediaDateSortMs(a);
-      const tb = mediaDateSortMs(b);
-      if (ta !== tb) return gridSortOrder === 'capture-desc' ? tb - ta : ta - tb;
-      // Within the same second, bursts go by their index so shots stay in order.
-      return (a.burstIndex ?? 0) - (b.burstIndex ?? 0);
-      });
+      : [...filtered].sort((a, b) =>
+          (b.reviewScore ?? 0) - (a.reviewScore ?? 0) ||
+          mediaDateSortMs(a) - mediaDateSortMs(b) ||
+          (a.burstIndex ?? 0) - (b.burstIndex ?? 0));
     // Apply collapse: when a burst is collapsed we only show its "leader"
     // (highest-rated shot, or the first by burstIndex). The leader surfaces
     // the total count so the user can expand it.
@@ -2613,7 +2698,7 @@ export function ThumbnailGrid() {
       seenCollapsedLeader.add(f.burstId);
       return true;
     });
-  }, [captureOrderedFiles, files, filter, gridSortOrder, collapsedSet, exposureAnchorPath, deferredSearchText, queuedSet, importFailedSet, faceIdentityPathMap, faceIdentityGroupedPaths, selectedSource]);
+  }, [orderedFiles, files.length, filter, gridSortOrder, collapsedSet, exposureAnchorPath, deferredSearchText, queuedSet, importFailedSet, faceIdentityPathMap, faceIdentityGroupedPaths, selectedSource]);
   const flatGridContentWidth = Math.max(0, flatGridWidth - 32);
   const virtualGridColumns = Math.max(1, Math.floor((flatGridContentWidth + 12) / (thumbnailSize + 12)));
   const virtualGridEnabled = viewMode === 'grid' && filter !== 'face-gallery' && !groupByFolder && sortedFiles.length > 300;
@@ -2637,7 +2722,7 @@ export function ThumbnailGrid() {
     const dates = new Set<string>();
     const exts = new Set<string>();
     const scenes = new Set<string>();
-    for (const f of files) {
+    for (const f of settledFiles) {
       cameras.add(f.cameraModel || 'Unknown camera');
       if (f.type === 'photo') lenses.add(f.lensModel || 'Unknown lens');
       dates.add(f.dateTaken ? f.dateTaken.slice(0, 10) : 'Undated');
@@ -2651,7 +2736,7 @@ export function ThumbnailGrid() {
       exts: [...exts].sort(),
       scenes: [...scenes].sort(),
     };
-  }, [files]);
+  }, [settledFiles]);
   const activeFaceGroupId = filter.startsWith('face:') ? decodeURIComponent(filter.slice(5)) : null;
   const activeFaceGroup = useMemo(() => {
     if (!activeFaceGroupId) return null;
@@ -2668,7 +2753,6 @@ export function ThumbnailGrid() {
     };
   }, [activeFaceGroupId, displayFaceIdentityGroups, files, filesByPath]);
 
-  const filePathSet = useMemo(() => new Set(files.map((file) => file.path)), [files]);
   const selectedFaceGroups = useMemo(
     () => displayFaceIdentityGroups.filter((group) => selectedFaceGroupIds.has(group.id)),
     [displayFaceIdentityGroups, selectedFaceGroupIds],
@@ -2839,24 +2923,26 @@ export function ThumbnailGrid() {
   }, [queuedPaths]);
 
   const normalizeSelectedPaths = useCallback((paths: string[]) => {
+    const known = getCataloguePathIndex(filesRef.current);
     const seen = new Set<string>();
     const normalized: string[] = [];
     for (const path of paths) {
-      if (!filePathSet.has(path) || seen.has(path)) continue;
+      if (!known.has(path) || seen.has(path)) continue;
       seen.add(path);
       normalized.push(path);
     }
     return normalized;
-  }, [filePathSet]);
+  }, []);
 
   const applySelectedPaths = useCallback((paths: string[]) => {
     const normalized = normalizeSelectedPaths(paths);
+    const previous = selectedPathsRef.current;
     selectedPathsRef.current = normalized;
     selectedPathSetRef.current = new Set(normalized);
-    if (!pathArraysEqual(normalized, selectedPaths)) {
+    if (!pathArraysEqual(normalized, previous)) {
       dispatch({ type: 'SET_SELECTED_PATHS', paths: normalized });
     }
-  }, [dispatch, normalizeSelectedPaths, pathArraysEqual, selectedPaths]);
+  }, [dispatch, normalizeSelectedPaths, pathArraysEqual]);
 
   const setSelectedIndices = useCallback((next: Set<number>) => {
     const paths = Array.from(next)
@@ -2893,14 +2979,19 @@ export function ThumbnailGrid() {
       }
       return;
     }
-    const nextIndex = sortedFiles.findIndex((file) => file.path === focusedPath);
-    if (nextIndex >= 0) {
-      if (nextIndex !== focusedIndex) dispatch({ type: 'SET_FOCUSED', index: nextIndex, path: focusedPath });
+    if (sortedFiles[focusedIndex]?.path === focusedPath) {
+      focusOrderRef.current = sortedFiles;
       return;
     }
-    if (focusedIndex !== 0 || focusedPath !== sortedFiles[0].path) {
-      dispatch({ type: 'SET_FOCUSED', index: 0, path: sortedFiles[0].path });
+    const visibleIndex = getCataloguePathIndex(sortedFiles);
+    const nextIndex = visibleIndex.get(focusedPath);
+    if (nextIndex !== undefined) {
+      focusOrderRef.current = sortedFiles;
+      dispatch({ type: 'SET_FOCUSED', index: nextIndex, path: focusedPath });
+      return;
     }
+    const fallback = nearestVisibleIndex(focusOrderRef.current.map((file) => file.path), focusedPath, visibleIndex);
+    dispatch({ type: 'SET_FOCUSED', index: fallback, path: sortedFiles[fallback].path });
   }, [dispatch, focusedIndex, focusedPath, sortedFiles]);
   useEffect(() => { multiClickSelectRef.current = multiClickSelect; }, [multiClickSelect]);
   useEffect(() => {
@@ -3008,7 +3099,7 @@ export function ThumbnailGrid() {
     lastCatalogFaceFileFingerprintsRef.current.clear();
     reviewScanCursorRef.current = 0;
     mediaDateSortCache = new WeakMap();
-    captureOrderCacheRef.current = null;
+    orderCacheRef.current = null;
     mediaSearchTextCache.clear();
   }, [selectedSource]);
   useEffect(() => {
@@ -3032,7 +3123,7 @@ export function ThumbnailGrid() {
     };
   }, []);
 
-  const catalogFacePersistFingerprint = useMemo(() => catalogFaceFingerprint(files), [files]);
+  const catalogFacePersistFingerprint = useMemo(() => catalogFaceFingerprint(settledFiles), [settledFiles]);
 
   useEffect(() => {
     if (!catalogFacePersistFingerprint || !selectedSource) return;
@@ -3855,20 +3946,18 @@ export function ThumbnailGrid() {
     };
   }, [resetFaceReviewAttempts, resumeAiReview]);
 
-  useEffect(() => {
-    const id = window.setInterval(() => setCacheStats(getPreviewCacheStats()), 750);
-    return () => window.clearInterval(id);
-  }, []);
-
   const getColumnsCount = useCallback(() => {
     const grid = gridRef.current;
     if (!grid) return 1;
     return getComputedStyle(grid).gridTemplateColumns.split(' ').length;
   }, []);
 
+  // Card callbacks must keep their identity across picks, ratings, thumbnail
+  // batches and AI flushes: a new closure defeats ThumbnailCard's memo and
+  // re-renders every mounted card on each keystroke.
   const setFocused = useCallback((index: number, pathOverride?: string | null) => {
-    dispatch({ type: 'SET_FOCUSED', index, path: pathOverride !== undefined ? pathOverride : index >= 0 ? sortedFiles[index]?.path ?? null : null });
-  }, [dispatch, sortedFiles]);
+    dispatch({ type: 'SET_FOCUSED', index, path: pathOverride !== undefined ? pathOverride : index >= 0 ? sortedFilesRef.current[index]?.path ?? null : null });
+  }, [dispatch]);
 
   const openSelectedReview = useCallback(() => {
     const target = getSelectedReviewStartTarget(sortedFiles, selectedPaths, focusedPath);
@@ -4103,37 +4192,31 @@ export function ThumbnailGrid() {
   }, [cullConfidence, decisionReasons, dispatch, files, groupPhotoEveryoneGood, keeperQuota, openDecisionPreview, queueActionsDisabled, queuedPaths, skipDuplicates]);
 
   const openPickBestGroupsPreview = useCallback(() => {
-    const groups = new Map<string, MediaFile[]>();
-    const add = (key: string, file: MediaFile) => groups.set(key, [...(groups.get(key) ?? []), file]);
-    for (const file of files) {
-      if (file.burstId && (file.burstSize ?? 0) > 1) add(`burst:${file.burstId}`, file);
-      if (file.visualGroupId && (file.visualGroupSize ?? 0) > 1) add(`visual:${file.visualGroupId}`, file);
-    }
+    const groups = collectReviewGroups(files);
     const groupedPaths = new Set<string>();
-    const keep = new Set<string>();
+    const winners = new Set<string>();
     const labels = new Map<string, Set<string>>();
     for (const [key, group] of groups) {
       if (group.length < 2) continue;
       const groupType = key.split(':', 1)[0];
       for (const file of group) {
         const reliableAnalysis = isAutoCullBulkDecisionEligible(file, eventMode);
-        const manualKeeper = file.pick !== 'rejected' && (
-          file.isProtected || (file.rating ?? 0) > 0 || file.pick === 'selected'
-        );
+        const manualKeeper = isManualKeeper(file);
         if (file.pick !== 'rejected' && (reliableAnalysis || manualKeeper)) groupedPaths.add(file.path);
         const current = labels.get(file.path) ?? new Set<string>();
         current.add(`${groupType} · ${group.length} photos`);
         labels.set(file.path, current);
         // An explicit reject is the photographer's latest decision and must win
         // over older protection/rating metadata.
-        if (file.pick !== 'rejected' && (file.isProtected || (file.rating ?? 0) > 0 || file.pick === 'selected')) keep.add(file.path);
+        if (manualKeeper) winners.add(file.path);
       }
       const winner = rankBestOfSelection(group.filter((file) => {
         if (file.pick === 'rejected') return false;
         return isAutoCullBulkDecisionEligible(file, eventMode);
       }))[0];
-      if (winner) keep.add(winner.path);
+      if (winner) winners.add(winner.path);
     }
+    const keep = withPairPartners(files, winners);
     const affected = files.filter((file) => groupedPaths.has(file.path));
     openDecisionPreview({
       id: `group-best:${Date.now()}`,
@@ -4294,7 +4377,7 @@ export function ThumbnailGrid() {
     if (filter.startsWith('burst:')) {
       dispatch({ type: 'SET_FILTER', filter: queuedPaths.length > 0 ? 'queue' : 'all' });
       setSearchText('');
-      setFocused(0);
+      if (!focusedPath) setFocused(0);
       return;
     }
     if (searchText.trim()) {
@@ -4303,13 +4386,13 @@ export function ThumbnailGrid() {
     }
     if (filter !== 'all') {
       dispatch({ type: 'SET_FILTER', filter: 'all' });
-      setFocused(0);
+      if (!focusedPath) setFocused(0);
       return;
     }
     if (viewMode !== 'grid') {
       dispatch({ type: 'SET_VIEW_MODE', mode: 'grid' });
     }
-  }, [dispatch, filter, queuedPaths.length, searchText, setFocused, viewMode]);
+  }, [dispatch, filter, focusedPath, queuedPaths.length, searchText, setFocused, viewMode]);
 
   // Prioritise panel photos in the single staged review orchestrator. Direct
   // FACE_ANALYZE calls here used to race background analysis, omit event/
@@ -4452,7 +4535,7 @@ export function ThumbnailGrid() {
         case 'filter.clear-search':
           setSearchText('');
           dispatch({ type: 'SET_FILTER', filter: 'all' });
-          setFocused(0);
+          if (!focusedPath) setFocused(0);
           return;
         case 'review.start':
           setReviewSprintMode(true);
@@ -4537,7 +4620,7 @@ export function ThumbnailGrid() {
               : focusedIndex >= 0 && focusedIndex < sortedFiles.length
                 ? [sortedFiles[focusedIndex].path]
                 : [];
-            targets.forEach((path) => dispatch({ type: 'SET_RATING', filePath: path, rating }));
+            if (targets.length > 0) dispatch({ type: 'SET_RATING_BATCH', filePaths: targets, rating });
           }
       }
     };
@@ -4550,6 +4633,7 @@ export function ThumbnailGrid() {
     enterQueueKeepersMode,
     files,
     focusedIndex,
+    focusedPath,
     handleBackToMain,
     importVisible,
     openAutoCullProposal,
@@ -4615,7 +4699,21 @@ export function ThumbnailGrid() {
         }
         return;
       }
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+      // The photo behind Settings or a dialog must never be marked by keys the
+      // user meant for that surface.
+      if (isModalOpen()) return;
+      if (viewMode === 'settings') {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          dispatch({ type: 'SET_VIEW_MODE', mode: 'grid' });
+        } else if (e.key === '?') {
+          e.preventDefault();
+          setShowShortcuts(true);
+        }
+        return;
+      }
+      if (controlOwnsKey(e, target)) return;
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         dispatch({ type: 'UNDO_FILE_EDIT' });
         return;
@@ -4690,32 +4788,45 @@ export function ThumbnailGrid() {
         }
       }
 
+      if (isAltChord(e, 'KeyA')) {
+        e.preventDefault();
+        if (selectedPaths.length >= 2) {
+          dispatch({ type: 'NORMALIZE_SELECTION_TO_MEDIAN', filePaths: selectedPaths });
+        }
+        return;
+      }
+      if (isForeignChord(e)) return;
+      if (e.repeat && !isRepeatableCullKey(e, keybinds)) {
+        e.preventDefault();
+        return;
+      }
+
       // ── Remappable keybind actions ────────────────────────────────────
       // Check each customisable binding before falling through to the static
       // switch. Modifier keys (Shift, Ctrl, Meta) still work as before for
       // the bulk-pick shortcuts — we only intercept the plain key.
       if (!e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
-        if (e.key === keybinds.pick) {
+        if (matchesKeybind(e, keybinds.pick)) {
           e.preventDefault();
           pickFile('selected', true);
           return;
         }
-        if (e.key === keybinds.reject) {
+        if (matchesKeybind(e, keybinds.reject)) {
           e.preventDefault();
           pickFile('rejected', true);
           return;
         }
-        if (e.key === keybinds.unflag) {
+        if (matchesKeybind(e, keybinds.unflag)) {
           e.preventDefault();
           pickFile(undefined, false);
           return;
         }
-        if (e.key === keybinds.compareMode) {
+        if (matchesKeybind(e, keybinds.compareMode)) {
           e.preventDefault();
           dispatch({ type: 'TOGGLE_CULL_MODE' });
           return;
         }
-        if (e.key === keybinds.queuePhoto) {
+        if (matchesKeybind(e, keybinds.queuePhoto)) {
           e.preventDefault();
           const targets = selectedPaths.length > 0
             ? selectedPaths
@@ -4725,7 +4836,7 @@ export function ThumbnailGrid() {
           if (targets.length > 0) queuePaths(targets);
           return;
         }
-        if (e.key === keybinds.nextPhoto) {
+        if (matchesKeybind(e, keybinds.nextPhoto)) {
           e.preventDefault();
           if (selectedPaths.length > 0) {
             const anchor = focusedIndex >= 0 ? focusedIndex : Math.min(...selectedIndices);
@@ -4735,7 +4846,7 @@ export function ThumbnailGrid() {
           }
           return;
         }
-        if (e.key === keybinds.prevPhoto) {
+        if (matchesKeybind(e, keybinds.prevPhoto)) {
           e.preventDefault();
           if (selectedPaths.length > 0) {
             const anchor = focusedIndex >= 0 ? focusedIndex : Math.min(...selectedIndices);
@@ -4745,7 +4856,7 @@ export function ThumbnailGrid() {
           }
           return;
         }
-        if (e.key === keybinds.burstSelect) {
+        if (matchesKeybind(e, keybinds.burstSelect)) {
           e.preventDefault();
           if (focusedIndex >= 0 && focusedIndex < sortedFiles.length) {
             const focused = sortedFiles[focusedIndex];
@@ -4757,7 +4868,7 @@ export function ThumbnailGrid() {
           }
           return;
         }
-        if (e.key === keybinds.burstCollapse) {
+        if (matchesKeybind(e, keybinds.burstCollapse)) {
           e.preventDefault();
           if (focusedIndex >= 0 && focusedIndex < sortedFiles.length) {
             const focused = sortedFiles[focusedIndex];
@@ -4765,7 +4876,7 @@ export function ThumbnailGrid() {
           }
           return;
         }
-        if (e.key === keybinds.jumpUnreviewed) {
+        if (matchesKeybind(e, keybinds.jumpUnreviewed)) {
           e.preventDefault();
           const startIdx = focusedIndex >= 0 ? focusedIndex + 1 : 0;
           const nextUnreviewed = sortedFiles.findIndex(
@@ -4774,7 +4885,7 @@ export function ThumbnailGrid() {
           if (nextUnreviewed >= 0) setFocused(nextUnreviewed);
           return;
         }
-        if (e.key === keybinds.batchRejectBurst && (viewMode === 'single' || viewMode === 'split')) {
+        if (matchesKeybind(e, keybinds.batchRejectBurst) && (viewMode === 'single' || viewMode === 'split')) {
           e.preventDefault();
           if (focusedIndex >= 0 && focusedIndex < sortedFiles.length) {
             const focused = sortedFiles[focusedIndex];
@@ -4790,12 +4901,12 @@ export function ThumbnailGrid() {
         // Star rating keys (remappable)
         const ratingKeys: (keyof typeof keybinds)[] = ['clearRating', 'rateOne', 'rateTwo', 'rateThree', 'rateFour', 'rateFive'];
         const ratingValues = [0, 1, 2, 3, 4, 5];
-        const ratingIdx = ratingKeys.findIndex((k) => keybinds[k] === e.key);
+        const ratingIdx = ratingKeys.findIndex((k) => matchesKeybind(e, keybinds[k]));
         if (ratingIdx >= 0) {
           e.preventDefault();
           const rating = ratingValues[ratingIdx];
           if (selectedPaths.length > 0) {
-            selectedPaths.forEach((path) => dispatch({ type: 'SET_RATING', filePath: path, rating }));
+            dispatch({ type: 'SET_RATING_BATCH', filePaths: selectedPaths, rating });
           } else if (focusedIndex >= 0 && focusedIndex < sortedFiles.length) {
             dispatch({ type: 'SET_RATING', filePath: sortedFiles[focusedIndex].path, rating });
             if (cullMode && focusedIndex < sortedFiles.length - 1) setFocused(focusedIndex + 1);
@@ -4808,7 +4919,7 @@ export function ThumbnailGrid() {
         if (colorLabel !== undefined) {
           e.preventDefault();
           if (selectedPaths.length > 0) {
-            const anyUnset = selectedPaths.some((p) => files.find((f) => f.path === p)?.colorLabel !== colorLabel);
+            const anyUnset = selectedPaths.some((p) => filesByPath.get(p)?.colorLabel !== colorLabel);
             dispatch({ type: 'SET_COLOR_LABEL_BATCH', filePaths: selectedPaths, label: anyUnset ? colorLabel : undefined });
           } else if (focusedIndex >= 0 && focusedIndex < sortedFiles.length) {
             const focused = sortedFiles[focusedIndex];
@@ -4816,6 +4927,7 @@ export function ThumbnailGrid() {
           }
           return;
         }
+        if (isRemappedAwayKey(e, keybinds)) return;
       }
 
       // ── Shift-modified bulk pick shortcuts (non-remappable, keep as-is) ──
@@ -4939,9 +5051,7 @@ export function ThumbnailGrid() {
           e.preventDefault();
           const rating = parseInt(e.key, 10);
           if (selectedPaths.length > 0) {
-            selectedPaths.forEach((path) => {
-              dispatch({ type: 'SET_RATING', filePath: path, rating });
-            });
+            dispatch({ type: 'SET_RATING_BATCH', filePaths: selectedPaths, rating });
           } else if (focusedIndex >= 0 && focusedIndex < sortedFiles.length) {
             dispatch({ type: 'SET_RATING', filePath: sortedFiles[focusedIndex].path, rating });
             if (cullMode && focusedIndex < sortedFiles.length - 1) {
@@ -5009,19 +5119,7 @@ export function ThumbnailGrid() {
         }
         case 'a':
         case 'A': {
-          if (e.metaKey || e.ctrlKey) break;
           e.preventDefault();
-          if (e.altKey) {
-            const targets = selectedPaths.length > 0
-              ? selectedPaths
-              : focusedIndex >= 0 && focusedIndex < sortedFiles.length
-                ? [sortedFiles[focusedIndex].path]
-                : [];
-            if (targets.length >= 2) {
-              dispatch({ type: 'NORMALIZE_SELECTION_TO_MEDIAN', filePaths: targets });
-            }
-            break;
-          }
           // Shift+A: select all photos in the focused file's burst/visual group
           if (e.shiftKey) {
             if (focusedIndex >= 0 && focusedIndex < sortedFiles.length) {
@@ -5077,17 +5175,14 @@ export function ThumbnailGrid() {
           } else if (filter.startsWith('burst:')) {
             e.preventDefault();
             dispatch({ type: 'SET_FILTER', filter: queuedPaths.length > 0 ? 'queue' : 'all' });
-            setFocused(0);
+            if (!focusedPath) setFocused(0);
           } else if (searchText.trim()) {
             e.preventDefault();
             setSearchText('');
           } else if (filter !== 'all') {
             e.preventDefault();
             dispatch({ type: 'SET_FILTER', filter: 'all' });
-            setFocused(0);
-          } else if (viewMode === 'settings') {
-            e.preventDefault();
-            dispatch({ type: 'SET_VIEW_MODE', mode: 'grid' });
+            if (!focusedPath) setFocused(0);
           } else if (viewMode === 'single' || viewMode === 'split' || viewMode === 'compare') {
             e.preventDefault();
             dispatch({ type: 'SET_VIEW_MODE', mode: 'grid' });
@@ -5101,7 +5196,7 @@ export function ThumbnailGrid() {
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [focusedIndex, sortedFiles, viewMode, virtualGridColumns, virtualGridEnabled, getColumnsCount, setFocused, pickFile, dispatch, selectedIndices, selectedPaths, cullMode, files, openBestOfSelection, openAdjacentBatch, openAdjacentBurst, queuePaths, showBestOfSelection, showShortcuts, bestScope?.title, bestScope?.canPrevBatch, bestScope?.canNextBatch, selectAllVisible, clearSelection, keybinds, filter, queuedPaths.length, searchText]);
+  }, [focusedIndex, sortedFiles, viewMode, virtualGridColumns, virtualGridEnabled, getColumnsCount, setFocused, pickFile, dispatch, selectedIndices, selectedPaths, cullMode, files, openBestOfSelection, openAdjacentBatch, openAdjacentBurst, queuePaths, showBestOfSelection, showShortcuts, bestScope?.title, bestScope?.canPrevBatch, bestScope?.canNextBatch, selectAllVisible, clearSelection, keybinds, filter, focusedPath, queuedPaths.length, searchText, exposureClipboard, exposureAnchorPath, exposureAdjustmentStep, filesByPath, setSelectedIndices]);
 
   useEffect(() => {
     const open = () => setShowShortcuts(true);
@@ -5130,6 +5225,14 @@ export function ThumbnailGrid() {
     setToolbarPos(null);
     if (viewMode !== 'grid') setShowAdvancedTools(false);
   }, [viewMode]);
+
+  // Clicking a card gives it DOM focus. Once the arrows move on, release it so
+  // Enter and Space act on the highlighted photo instead of the clicked one.
+  useEffect(() => {
+    const active = document.activeElement;
+    if (!(active instanceof HTMLElement) || !active.matches('[data-photo-card]')) return;
+    if (active.dataset.photoCard !== focusedPath) active.blur();
+  }, [focusedPath]);
 
   useEffect(() => {
     if (focusedIndex < 0) return;
@@ -5289,11 +5392,7 @@ export function ThumbnailGrid() {
     )
   ), [compareDisplayFiles, getThumbnailWhiteBalance]);
   const handleCompareWinner = useCallback((winner: MediaFile) => {
-    const keep = new Set(compareDisplayFiles
-      .filter((file) => file.path === winner.path || (
-        file.pick !== 'rejected' && (file.isProtected || (file.rating ?? 0) > 0 || file.pick === 'selected')
-      ))
-      .map((file) => file.path));
+    const keep = comparisonKeepPaths(compareDisplayFiles, winner.path);
     openDecisionPreview({
       id: `compare-winner:${Date.now()}`,
       title: 'Preview comparison winner',
@@ -5307,7 +5406,7 @@ export function ThumbnailGrid() {
         reasons: decisionReasons(file, file.path === winner.path
           ? 'chosen comparison winner'
           : keep.has(file.path)
-            ? 'protected, rated or manually picked'
+            ? 'protected, rated, manually picked or paired RAW/JPEG'
             : 'other compared candidate'),
       })),
       unchangedCount: Math.max(0, files.length - compareDisplayFiles.length),
@@ -5347,11 +5446,7 @@ export function ThumbnailGrid() {
     ? bestOfAutomaticDecision(bestPanelFiles, eventMode)
     : null;
   const rejectBestPanelRest = useCallback((best: MediaFile, advanceAfterApply = false) => {
-    const keep = new Set(bestPanelFiles
-      .filter((file) => file.path === best.path || (
-        file.pick !== 'rejected' && (file.isProtected || (file.rating ?? 0) > 0 || file.pick === 'selected')
-      ))
-      .map((file) => file.path));
+    const keep = comparisonKeepPaths(bestPanelFiles, best.path);
     const decisionFiles = bestPanelFiles.filter((file) =>
       keep.has(file.path) || isAutoCullBulkDecisionEligible(file, eventMode),
     );
@@ -5369,7 +5464,7 @@ export function ThumbnailGrid() {
         reasons: decisionReasons(file, file.path === best.path
           ? 'top-ranked candidate in this comparison'
           : keep.has(file.path)
-            ? 'protected, rated or manually picked'
+            ? 'protected, rated, manually picked or paired RAW/JPEG'
             : 'lower-ranked comparable frame'),
       })),
       unchangedCount: Math.max(0, files.length - decisionFiles.length),
@@ -5399,11 +5494,10 @@ export function ThumbnailGrid() {
 
   // Map path → index in sortedFiles so the folder-group render doesn't
   // have to call indexOf() for every card.
-  const pathToSortedIndex = useMemo(() => {
-    const m = new Map<string, number>();
-    sortedFiles.forEach((f, i) => m.set(f.path, i));
-    return m;
-  }, [sortedFiles]);
+  const pathToSortedIndex = useMemo(
+    () => groupByFolder ? getCataloguePathIndex(sortedFiles) : new Map<string, number>(),
+    [groupByFolder, sortedFiles],
+  );
 
   // Folder groups preserve the grid's selected order. Previously this view
   // silently re-sorted each folder by rating/date, so Capture time and Name
@@ -5444,7 +5538,7 @@ export function ThumbnailGrid() {
     let duplicates = 0;
     const faceGroupIds = new Set<string>();
 
-    for (const file of files) {
+    for (const file of settledFiles) {
       if (file.type !== 'photo') continue;
       total++;
       const hasEmbeddings = hasFaceMatchData(file);
@@ -5508,7 +5602,7 @@ export function ThumbnailGrid() {
       strongCandidates,
       duplicates,
     };
-  }, [displayFaceIdentityGroups.length, files, queuedPaths.length]);
+  }, [displayFaceIdentityGroups.length, settledFiles, queuedPaths.length]);
   const faceScanEtaActive =
     reviewStats.total > 0 &&
     reviewStats.faceScanned < reviewStats.total &&
@@ -5661,6 +5755,7 @@ export function ThumbnailGrid() {
     void window.electronAPI.setSettings({ superSpeedMode: next });
   }, [dispatch, superSpeedMode]);
   const sprintRemaining = useMemo(() => {
+    if (!reviewSprintMode) return 0;
     let count = 0;
     for (const file of sortedFiles) {
       if (
@@ -5672,7 +5767,7 @@ export function ThumbnailGrid() {
       }
     }
     return count;
-  }, [sortedFiles]);
+  }, [reviewSprintMode, sortedFiles]);
   const visibleThumbStats = useMemo(() => {
     const total = sortedFiles.length;
     let ready = 0;
@@ -5680,26 +5775,19 @@ export function ThumbnailGrid() {
     return { total, ready };
   }, [sortedFiles]);
   const allTargetsNormalized = normalizeTargetPaths.length > 0 &&
-    normalizeTargetPaths.every((p) => files.find((f) => f.path === p)?.normalizeToAnchor);
+    normalizeTargetPaths.every((p) => filesByPath.get(p)?.normalizeToAnchor);
   const duplicateCount = useMemo(
-    () => files.reduce((count, file) => count + (file.visualGroupId ? 1 : 0), 0),
-    [files],
+    () => settledFiles.reduce((count, file) => count + (file.visualGroupId ? 1 : 0), 0),
+    [settledFiles],
   );
   const catalogMatchCount = useMemo(() => {
     let count = 0;
-    for (const file of files) if (file.duplicateMemory) count++;
+    for (const file of settledFiles) if (file.duplicateMemory) count++;
     return count;
-  }, [files]);
-  const highBlurRejectPaths = useMemo(() => {
-    const paths: string[] = [];
-    for (const file of files) {
-      if (file.blurRisk === 'high' && file.pick !== 'selected') paths.push(file.path);
-    }
-    return paths;
-  }, [files]);
+  }, [settledFiles]);
   const groupedDecisionCount = useMemo(() => {
     let count = 0;
-    for (const file of files) {
+    for (const file of settledFiles) {
       if (
         (file.burstId && file.burstSize && file.burstSize > 1) ||
         (file.visualGroupId && file.visualGroupSize && file.visualGroupSize > 1) ||
@@ -5709,7 +5797,7 @@ export function ThumbnailGrid() {
       }
     }
     return count;
-  }, [files]);
+  }, [settledFiles]);
   const avgManualStops = normalizeTargetPaths.length > 0
     ? normalizeTargetPaths.reduce((sum, p) => sum + (filesByPath.get(p)?.exposureAdjustmentStops ?? 0), 0) / normalizeTargetPaths.length
     : 0;
@@ -5732,9 +5820,9 @@ export function ThumbnailGrid() {
   // satisfy the Rules of Hooks).
   const burstIds = useMemo(() => {
     const ids = new Set<string>();
-    for (const f of files) if (f.burstId && f.burstSize && f.burstSize > 1) ids.add(f.burstId);
+    for (const f of settledFiles) if (f.burstId && f.burstSize && f.burstSize > 1) ids.add(f.burstId);
     return ids;
-  }, [files]);
+  }, [settledFiles]);
   const reviewFlow = useMemo(() => {
     const filterLabel = filter.startsWith('face:')
       ? 'Similar face'
@@ -6010,7 +6098,6 @@ export function ThumbnailGrid() {
     );
   }
 
-  const thumbCount = files.filter((f) => f.thumbnail).length;
   const thumbsLoading = phase === 'scanning' && files.length > 0 && thumbCount < files.length;
   const isSingle = (viewMode === 'single' || viewMode === 'split') && focusedFile;
   const allBurstsCollapsed = burstIds.size > 0 && burstIds.size === collapsedBursts.length;
@@ -6122,7 +6209,7 @@ export function ThumbnailGrid() {
           <div className="w-px h-4 bg-border" />
           <button
             disabled
-            className="px-3 py-1.5 text-[11px] text-text-faint opacity-40 cursor-not-allowed"
+            className="whitespace-nowrap px-3 py-1.5 text-[11px] text-text-faint opacity-40 cursor-not-allowed"
             title="Exposure normalization requires a non-original save format (JPEG / TIFF / HEIC)"
           >
             ⊕ Anchor
@@ -6199,8 +6286,8 @@ export function ThumbnailGrid() {
           {normalizeTargetPaths.length >= 2 && (
             <button
               onClick={handleMatchToMedian}
-              className="px-3 py-1.5 text-[11px] text-text-secondary hover:text-orange-400 hover:bg-orange-500/10 transition-colors"
-              title="Auto-normalize this batch by picking the median-exposure shot as the anchor and flagging the rest for normalization (Alt+A)"
+              className="whitespace-nowrap px-3 py-1.5 text-[11px] text-text-secondary hover:text-orange-400 hover:bg-orange-500/10 transition-colors"
+              title={`Auto-normalize this batch by picking the median-exposure shot as the anchor and flagging the rest for normalization (${isMacPlatform ? 'Option' : 'Alt'}+A)`}
             >
               Auto-norm
             </button>
@@ -6212,7 +6299,7 @@ export function ThumbnailGrid() {
           <div className="w-px h-4 bg-border" />
           <button
             disabled
-            className="px-3 py-1.5 text-[11px] text-text-faint opacity-40 cursor-not-allowed"
+            className="whitespace-nowrap px-3 py-1.5 text-[11px] text-text-faint opacity-40 cursor-not-allowed"
             title="Auto-normalize batch requires a non-original save format (JPEG / TIFF / HEIC)"
           >
             Auto-norm
@@ -6324,7 +6411,7 @@ export function ThumbnailGrid() {
             icon={MoreHorizontal}
             tone={showAdvancedTools ? 'primary' : 'neutral'}
             onClick={() => setShowAdvancedTools((v) => !v)}
-            title="Show extra tools. Use Ctrl/Cmd+K for the full command palette."
+            title={`Show extra tools. Use ${MOD_LABEL}+K for the full command palette.`}
           >
             {showAdvancedTools ? 'Less' : 'More'}
           </ActionButton>
@@ -6388,7 +6475,7 @@ export function ThumbnailGrid() {
             <span>{reviewStats.pending} open</span>
           </span>
         )}
-        <div className="shrink-0 flex items-center gap-1" title={`Thumbnail size: ${thumbnailSize}px. Use the slider or Ctrl/Cmd+scroll in the grid.`}>
+        <div className="shrink-0 flex items-center gap-1" title={`Thumbnail size: ${thumbnailSize}px. Use the slider or ${MOD_LABEL}+scroll in the grid.`}>
           <span className="text-[9px] text-text-faint">S</span>
           <input
             type="range"
@@ -6402,7 +6489,7 @@ export function ThumbnailGrid() {
           <span className="text-[9px] text-text-faint">L</span>
         </div>
         <span className="shrink-0 text-[10px] text-text-faint">
-          {isPro ? 'Ctrl/Cmd+K for all commands' : 'Simple mode'}
+          {isPro ? `${MOD_LABEL}+K for all commands` : 'Simple mode'}
         </span>
         {isPro && aiReviewEnabled && totalPhotoCount > 0 && (
           <button
@@ -6568,12 +6655,7 @@ export function ThumbnailGrid() {
             >
               Import Visible
             </ActionButton>
-            <span
-              className="inline-flex shrink-0 items-center rounded-md border border-border bg-surface-raised px-2 py-1 text-[10px] text-text-faint"
-              title={`Preview cache: ${cacheStats.cached} cached, ${cacheStats.decoded} decoded, ${cacheStats.inflight} in-flight, ${cacheStats.queued} queued.`}
-            >
-              Cache {cacheStats.cached}
-            </span>
+            <PreviewCacheBadge />
           </ToolbarGroup>
         )}
       </div>
@@ -6620,7 +6702,7 @@ export function ThumbnailGrid() {
         />
       )}
       {/* Unified header */}
-      <div className="shrink-0 px-2 py-1 flex items-center gap-1 border-b border-border">
+      <div className="shrink-0 px-2 py-1 flex flex-wrap items-center gap-1 border-b border-border">
         {canGoBack && (
           <button
             type="button"
@@ -6694,7 +6776,7 @@ export function ThumbnailGrid() {
                 >Queue</button>
                 <button onClick={openBestOfSelection} title="If the focused photo is in a burst, rank that whole burst. Otherwise rank the selected candidates. Shortcut: Shift+B." className="px-2 py-0.5 text-[11px] text-text-secondary hover:text-yellow-300 hover:bg-yellow-500/10 rounded transition-colors">Best</button>
                 <div className="w-px h-3 bg-border mx-1" />
-                <button onClick={selectAllVisible} title="Select all visible files (Ctrl/Cmd+A)" className="px-2 py-0.5 text-[11px] text-text-secondary hover:text-blue-300 hover:bg-blue-500/10 rounded transition-colors">Select all</button>
+                <button onClick={selectAllVisible} title={`Select all visible files (${MOD_LABEL}+A)`} className="px-2 py-0.5 text-[11px] text-text-secondary hover:text-blue-300 hover:bg-blue-500/10 rounded transition-colors">Select all</button>
               </>
             ) : null}
           </div>
@@ -6867,7 +6949,7 @@ export function ThumbnailGrid() {
             title="Group files by source subfolder. Keeps the selected sort order."
           >
             <svg className="w-3.5 h-3.5" viewBox="0 0 20 20" fill="currentColor">
-              <path fillRule="evenodd" d="M2 6a2 2 0 012-2h4l2 2h4a2 2 0 012 2v6a2 2 0 01-2-2V6z" clipRule="evenodd" />
+              <path fillRule="evenodd" d="M2 6a2 2 0 012-2h4l2 2h4a2 2 0 012 2v6a2 2 0 01-2 2H4a2 2 0 01-2-2V6z" clipRule="evenodd" />
             </svg>
           </button>
         </div>
@@ -7085,7 +7167,7 @@ export function ThumbnailGrid() {
       {/* Content */}
       <div className="flex-1 min-h-0">
         {viewMode === 'compare' ? (
-          <div className="h-full relative">
+          <div className="h-full relative" data-media-surface="">
             <CompareView
               files={compareDisplayFiles.map(liveReviewFile)}
               previewStopsByPath={comparePreviewStopsByPath}
@@ -7100,7 +7182,7 @@ export function ThumbnailGrid() {
             {floatingToolbar}
           </div>
         ) : viewMode === 'single' && focusedFile ? (
-          <div className="h-full relative">
+          <div className="h-full relative" data-media-surface="">
             <SingleView
               file={liveReviewFile(focusedFile)}
               files={files}
@@ -7154,7 +7236,7 @@ export function ThumbnailGrid() {
                 })}
               </div>
             </div>
-            <div className="flex-1 min-w-0 relative">
+            <div className="flex-1 min-w-0 relative" data-media-surface="">
               {focusedFile ? (
                 <SingleView
                   file={liveReviewFile(focusedFile)}

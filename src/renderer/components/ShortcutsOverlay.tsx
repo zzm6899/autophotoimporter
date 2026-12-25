@@ -1,24 +1,27 @@
 import { useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import { useAppState } from '../context/ImportContext';
+import { isMacPlatform, MOD_LABEL } from '../utils/cullingKeys';
 
 interface ShortcutsOverlayProps {
   onClose: () => void;
 }
 
 const fixedShortcuts = [
-  ['Ctrl/Cmd+K', 'Open command palette for views, imports, AI review, bulk actions, settings, and diagnostics'],
+  [`${MOD_LABEL}+K`, 'Open command palette for views, imports, AI review, bulk actions, settings, and diagnostics'],
   ['Enter', 'Open focused photo in detail view'],
-  ['Ctrl+A', 'Select all visible results'],
+  [`${MOD_LABEL}+A`, 'Select all visible results'],
   ['Shift+◀▶', 'Previous / next burst'],
-  ['Ctrl+Shift+◀▶', 'Previous / next batch page (panel open)'],
+  [`${MOD_LABEL}+Shift+◀▶`, 'Previous / next batch page (panel open)'],
   ['Shift+A', 'Select all photos in focused burst/group'],
   ['Shift+B', 'Best of focused burst'],
   ['A', 'Normalize selection to focused anchor'],
+  [isMacPlatform ? 'Option+A' : 'Alt+A', 'Normalize selection to its median exposure'],
   ['[ / ] / \\', 'Manual exposure down, up, reset'],
-  ['Ctrl+C / V', 'Copy/paste exposure recipe'],
+  [`${MOD_LABEL}+C / V`, 'Copy/paste exposure recipe'],
   ['Space', 'Hold original in detail preview'],
-  ['Ctrl+Wheel', 'Zoom compare view together'],
+  [`${MOD_LABEL}+Wheel`, 'Zoom compare view together'],
+  [`${MOD_LABEL}+Z`, 'Undo the last pick, rating, label, or exposure edit'],
   ['Esc', 'Back / deselect'],
 ];
 
@@ -144,7 +147,7 @@ export function ShortcutsOverlay({ onClose }: ShortcutsOverlayProps) {
         <div className="min-h-0 overflow-y-auto p-4 grid gap-4 lg:grid-cols-[1fr_1fr]">
           <div>
             <h3 className="text-[10px] font-semibold text-text-muted uppercase tracking-wider mb-2">Current Keybinds</h3>
-            <div className="grid grid-cols-[88px_1fr] gap-x-3 gap-y-2">
+            <div className="grid grid-cols-[124px_1fr] gap-x-3 gap-y-2">
               {visibleShortcuts.map(([key, label]) => (
                 <div key={key} className="contents">
                   <span className="text-[11px] font-mono text-text bg-surface-raised rounded px-1.5 py-0.5 text-center">{key}</span>
@@ -154,7 +157,7 @@ export function ShortcutsOverlay({ onClose }: ShortcutsOverlayProps) {
               {visibleShortcuts.length === 0 && <p className="col-span-2 text-xs text-text-muted">No matching shortcuts.</p>}
             </div>
             <h3 className="text-[10px] font-semibold text-text-muted uppercase tracking-wider mt-5 mb-2">Fixed Shortcuts</h3>
-            <div className="grid grid-cols-[88px_1fr] gap-x-3 gap-y-2">
+            <div className="grid grid-cols-[124px_1fr] gap-x-3 gap-y-2">
               {visibleFixedShortcuts.map(([key, label]) => (
                 <div key={key} className="contents">
                   <span className="text-[11px] font-mono text-text bg-surface-raised rounded px-1.5 py-0.5 text-center">{key}</span>

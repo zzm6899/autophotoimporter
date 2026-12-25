@@ -648,8 +648,9 @@ export function CommandPalette() {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const photoCount = useMemo(() => files.reduce((count, file) => count + (file.type === 'photo' ? 1 : 0), 0), [files]);
+  const photoCount = useMemo(() => !open ? 0 : files.reduce((count, file) => count + (file.type === 'photo' ? 1 : 0), 0), [files, open]);
   const queuedImportableCount = useMemo(() => {
+    if (!open) return 0;
     const queued = new Set(queuedPaths);
     return files.reduce((count, file) => (
       queued.has(file.path) &&
@@ -659,7 +660,7 @@ export function CommandPalette() {
         ? count + 1
         : count
     ), 0);
-  }, [files, queuedPaths, skipDuplicates]);
+  }, [files, open, queuedPaths, skipDuplicates]);
   const focused = selectedPaths.length > 0 || focusedIndex >= 0 || !!focusedPath;
 
   useEffect(() => {

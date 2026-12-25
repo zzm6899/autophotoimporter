@@ -42,3 +42,10 @@ export function getOutsideSourceFiles(sourceRoot: string | null | undefined, fil
   if (!sourceRoot?.trim()) return [];
   return files.filter((file) => !isPathInsideSourceRoot(sourceRoot, file.path));
 }
+
+export function countPathsOutsideSource(sourceRoot: string | null | undefined, paths: Iterable<string>): number {
+  if (!sourceRoot?.trim()) return 0;
+  let count = 0;
+  for (const filePath of paths) if (!isPathInsideSourceRoot(sourceRoot, filePath)) count++;
+  return count;
+}

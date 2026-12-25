@@ -1,7 +1,7 @@
 import { useMemo, type ReactNode } from 'react';
 import { AlertTriangle, CheckCircle2, Download, FolderOpen, Gauge, Images } from 'lucide-react';
 import type { ModelDownloadProgress } from '../../main/preload';
-import { useAppState } from '../context/ImportContext';
+import { useAppState, useSettledFiles } from '../context/ImportContext';
 import { formatSize } from '../utils/formatters';
 
 type WorkflowStepTone = 'done' | 'active' | 'idle' | 'blocked';
@@ -53,13 +53,13 @@ export function WorkflowStepper({ modelDownload }: { modelDownload: ModelDownloa
   const {
     selectedSource,
     destination,
-    files,
     queuedPaths,
     selectedPaths,
     phase,
     ftpSyncStatus,
     experienceMode,
   } = useAppState();
+  const files = useSettledFiles();
   const isPro = experienceMode === 'pro';
   const sourceDone = !!selectedSource;
   const reviewDone = files.length > 0;

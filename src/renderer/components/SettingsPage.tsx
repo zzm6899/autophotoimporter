@@ -26,6 +26,7 @@ import { WatchFoldersPanel } from './WatchFoldersPanel';
 import { CatalogPanel } from './CatalogPanel';
 import { ImportHealthDashboard } from './ImportHealthDashboard';
 import { ActionButton, IconButton, SectionHeader, StatusPill } from './ui';
+import { MOD_LABEL } from '../utils/cullingKeys';
 
 interface SettingsPageProps {
   onClose: () => void;
@@ -1224,7 +1225,7 @@ export function SettingsPage({ onClose, inline = false }: SettingsPageProps) {
         <div className="flex items-center gap-2">
           {inline && experienceMode === 'pro' && (
             <span className="hidden rounded border border-border bg-surface-alt px-2 py-1 text-[10px] text-text-muted sm:inline">
-              Ctrl/Cmd+K opens every command
+              {MOD_LABEL}+K opens every command
             </span>
           )}
           <IconButton

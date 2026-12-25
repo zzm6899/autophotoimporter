@@ -6,6 +6,7 @@ import type { ModelDownloadProgress } from '../../main/preload';
 import { OPEN_COMMAND_PALETTE_EVENT } from './CommandPalette';
 import { IconButton } from './ui';
 import { WorkflowStepper } from './WorkflowStepper';
+import { MOD_LABEL } from '../utils/cullingKeys';
 
 interface LayoutProps {
   left: ReactNode;
@@ -119,7 +120,7 @@ export function Layout({ left, center, right }: LayoutProps) {
           />
           <IconButton
             icon={Search}
-            label="Open command palette (Ctrl/Cmd+K)"
+            label={`Open command palette (${MOD_LABEL}+K)`}
             onClick={() => window.dispatchEvent(new Event(OPEN_COMMAND_PALETTE_EVENT))}
             size="xs"
           />

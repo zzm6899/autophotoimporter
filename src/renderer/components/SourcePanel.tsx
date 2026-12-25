@@ -1,13 +1,14 @@
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useCallback, useEffect, useMemo } from 'react';
 import type { LucideIcon } from 'lucide-react';
 import { FolderClock, FolderOpen, HardDrive, Server } from 'lucide-react';
-import { useAppState, useAppDispatch } from '../context/ImportContext';
+import { useAppState, useAppDispatch, useSettledFiles } from '../context/ImportContext';
 import { useFileScanner } from '../hooks/useFileScanner';
 import { VolumeItem } from './VolumeItem';
 import { FtpPanel } from './FtpPanel';
 import { formatSize } from '../utils/formatters';
 import type { CatalogStats, WatchFolder } from '../../shared/types';
-import { getOutsideSourceFiles } from '../utils/sourcePath';
+import { getCataloguePathIndex } from '../utils/catalogueDelta';
+import { countPathsOutsideSource } from '../utils/sourcePath';
 
 const isMac = typeof window !== 'undefined' && window.electronAPI?.platform === 'darwin';
 const MOD = isMac ? '\u2318' : 'Ctrl';
@@ -63,7 +64,7 @@ function SourceCard({
 }
 
 export function SourcePanel() {
-  const { volumes, selectedSource, scanDiagnostics, files, phase, sourceKind, scanPaused, volumeImportQueue, experienceMode, importRunning, ftpStatus } = useAppState();
+  const { volumes, selectedSource, scanDiagnostics, phase, sourceKind, scanPaused, volumeImportQueue, experienceMode, importRunning, ftpStatus } = useAppState();
   const dispatch = useAppDispatch();
   const { startScan, cancelScan, pauseScan, resumeScan } = useFileScanner();
   const isPro = experienceMode === 'pro';
@@ -215,15 +216,30 @@ export function SourcePanel() {
     window.setTimeout(() => setCatalogNotice(null), 4000);
   };
 
-  const photoCount = files.filter((f) => f.type === 'photo').length;
-  const videoCount = files.filter((f) => f.type === 'video').length;
-  const pickedCount = files.filter((f) => f.pick === 'selected').length;
-  const rejectedCount = files.filter((f) => f.pick === 'rejected').length;
-  const duplicateCount = files.filter((f) => f.duplicate).length;
-  const memoryDuplicateCount = files.filter((f) => f.duplicateMemory).length;
-  const outsideSourceCount = getOutsideSourceFiles(selectedSource, files).length;
-  const protectedCount = files.filter((f) => f.isProtected).length;
-  const totalSize = files.reduce((sum, f) => sum + f.size, 0);
+  // This panel re-renders on every focus change, so its catalogue totals must
+  // not be recounted per arrow key, and may trail a pick briefly.
+  const settledFiles = useSettledFiles();
+  const { photoCount, videoCount, pickedCount, rejectedCount, duplicateCount, memoryDuplicateCount, protectedCount, totalSize } = useMemo(() => {
+    const totals = { photoCount: 0, videoCount: 0, pickedCount: 0, rejectedCount: 0, duplicateCount: 0, memoryDuplicateCount: 0, protectedCount: 0, totalSize: 0 };
+    for (const file of settledFiles) {
+      if (file.type === 'photo') totals.photoCount++;
+      else if (file.type === 'video') totals.videoCount++;
+      if (file.pick === 'selected') totals.pickedCount++;
+      else if (file.pick === 'rejected') totals.rejectedCount++;
+      if (file.duplicate) totals.duplicateCount++;
+      if (file.duplicateMemory) totals.memoryDuplicateCount++;
+      if (file.isProtected) totals.protectedCount++;
+      totals.totalSize += file.size;
+    }
+    return totals;
+  }, [settledFiles]);
+  // Path containment depends only on which files exist; the shared path index
+  // keeps its identity across picks, ratings, thumbnails and AI updates.
+  const catalogueIndex = getCataloguePathIndex(settledFiles);
+  const outsideSourceCount = useMemo(
+    () => countPathsOutsideSource(selectedSource, catalogueIndex.keys()),
+    [catalogueIndex, selectedSource],
+  );
   const enabledWatchCount = watchFolders.filter((folder) => folder.enabled).length;
   const dcimVolumeCount = volumes.filter((v) => v.hasDcim).length;
   const sourceLabel = sourceKind === 'ftp' ? 'FTP' : selectedSource ? 'Local source' : 'Choose source';
@@ -298,7 +314,7 @@ export function SourcePanel() {
           {/* Detected volumes */}
           {volumes.length > 0 && (
             <div className="border-b border-border">
-              <div className="px-2.5 pb-1.5 space-y-1">
+              <div className="flex flex-wrap items-center justify-between gap-1 px-2.5 pb-1.5">
                 <span className="text-[10px] text-text-secondary">Detected Devices</span>
                 {isPro && volumes.filter((v) => v.hasDcim).length >= 2 ? (
                   <button
@@ -458,7 +474,7 @@ export function SourcePanel() {
       )}
 
       {/* File stats */}
-      {files.length > 0 && (
+      {settledFiles.length > 0 && (
         <div className="px-2.5 py-2 space-y-1.5">
           <h3 className="text-[10px] font-semibold text-text-secondary uppercase tracking-wider">Library</h3>
           <div className="space-y-0.5 text-[11px]">
@@ -562,7 +578,7 @@ export function SourcePanel() {
 
       {/* Help section — onboarding when empty, shortcuts when files loaded */}
       <div className="mt-auto px-2.5 py-2 border-t border-border">
-        {files.length === 0 ? (
+        {settledFiles.length === 0 ? (
           <>
             <h3 className="text-[10px] text-text-muted uppercase tracking-wider mb-1.5">How it works</h3>
             <div className="space-y-1.5 text-[10px] text-text-muted">

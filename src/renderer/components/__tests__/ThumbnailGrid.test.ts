@@ -1,6 +1,70 @@
 import { describe, expect, it } from 'vitest';
-import { alignBestOfBatchOffset, bestOfAutomaticDecision, formatFaceProviderSummary, getReviewStartTarget, getSelectedReviewStartTarget, hasPendingVisualHashInput, isJpegFamilyPhoto, isRawFilterPhoto, nextOptionalReviewFeatureFailure, planTerminalReviewGrouping, reconcileOptionalReviewFeatureAvailability, shouldFinalizeFaceAnalysisFailure, shouldOpenBestOfSelectionPanel, shouldQueueVisibleImportablePaths, shouldRunOnnxForReview, sliceBestOfBatchPathPage, summarizeBestOfBatchPage, summarizeReviewFlowHealth, summarizeReviewFlowNextStep } from '../ThumbnailGrid';
+import { alignBestOfBatchOffset, bestOfAutomaticDecision, comparisonKeepPaths, formatFaceProviderSummary, getReviewStartTarget, getSelectedReviewStartTarget, hasPendingVisualHashInput, isJpegFamilyPhoto, isRawFilterPhoto, nearestVisibleIndex, normalizeFaceEngineBoxes, nextOptionalReviewFeatureFailure, planTerminalReviewGrouping, reconcileOptionalReviewFeatureAvailability, shouldFinalizeFaceAnalysisFailure, shouldOpenBestOfSelectionPanel, shouldQueueVisibleImportablePaths, shouldRunOnnxForReview, sliceBestOfBatchPathPage, sortedCataloguePositions, summarizeBestOfBatchPage, summarizeReviewFlowHealth, summarizeReviewFlowNextStep } from '../ThumbnailGrid';
 import type { MediaFile } from '../../../shared/types';
+
+describe('comparisonKeepPaths', () => {
+  const photo = (path: string, extra: Partial<MediaFile> = {}): MediaFile =>
+    ({ path, name: path.slice(1), size: 1, type: 'photo', extension: path.slice(path.lastIndexOf('.')), ...extra });
+
+  it('keeps the RAW partner of the winner and of manual keepers', () => {
+    const files = [photo('/a.jpg'), photo('/a.nef'), photo('/b.jpg', { rating: 3 }), photo('/b.nef'), photo('/c.jpg'), photo('/c.nef')];
+    expect([...comparisonKeepPaths(files, '/a.jpg')].sort()).toEqual(['/a.jpg', '/a.nef', '/b.jpg', '/b.nef']);
+  });
+
+  it('leaves an explicitly rejected partner rejected', () => {
+    expect([...comparisonKeepPaths([photo('/a.jpg'), photo('/a.nef', { pick: 'rejected' })], '/a.jpg')]).toEqual(['/a.jpg']);
+  });
+});
+
+describe('nearestVisibleIndex', () => {
+  const visible = (paths: string[]) => new Map(paths.map((path, index) => [path, index]));
+
+  it('moves to the next surviving photo, then back, never to the top of the shoot', () => {
+    const before = ['a', 'b', 'c', 'd', 'e'];
+    expect(nearestVisibleIndex(before, 'c', visible(['a', 'b', 'd', 'e']))).toBe(2);
+    expect(nearestVisibleIndex(before, 'e', visible(['a', 'b', 'c', 'd']))).toBe(3);
+    expect(nearestVisibleIndex(before, 'b', visible(['a', 'e']))).toBe(1);
+    expect(nearestVisibleIndex(before, 'missing', visible(['a']))).toBe(0);
+  });
+});
+
+describe('sortedCataloguePositions', () => {
+  const photo = (name: string, dateTaken?: string, burstIndex?: number) =>
+    ({ path: `/${name}`, name, size: 1, type: 'photo', extension: '.jpg', dateTaken, burstIndex }) as MediaFile;
+  const files = [
+    photo('IMG_10.jpg', '2026-10-01T10:00:02Z'),
+    photo('img_2.jpg', '2026-10-01T10:00:01Z', 2),
+    photo('IMG_1.jpg', '2026-10-01T10:00:01Z', 1),
+  ];
+
+  it('orders by time or natural name with burst sequence as the tie break', () => {
+    expect(sortedCataloguePositions(files, 'capture-asc')).toEqual([2, 1, 0]);
+    expect(sortedCataloguePositions(files, 'capture-desc')).toEqual([0, 2, 1]);
+    expect(sortedCataloguePositions(files, 'name-asc')).toEqual([2, 1, 0]);
+  });
+});
+
+describe('normalizeFaceEngineBoxes', () => {
+  const box = { x: 0.1, y: 0.1, width: 0.2, height: 0.2, eyeScore: 2, eyeSharpness: 0.6 };
+
+  it('keeps the eye classifier verdict and its confidence', () => {
+    expect(normalizeFaceEngineBoxes([{ ...box, eyeState: 'closed', eyeOpenConfidence: 0.08 }])[0])
+      .toMatchObject({ eyeState: 'closed', eyeOpenConfidence: 0.08, eyeScore: 2, eyeSharpness: 0.6 });
+  });
+
+  it('drops malformed eye verdicts so they stay neutral', () => {
+    const [invalidState, invalidConfidence, legacy] = normalizeFaceEngineBoxes([
+      { ...box, eyeState: 'shut' as never, eyeOpenConfidence: 0.1 },
+      { ...box, eyeState: 'open', eyeOpenConfidence: Number.NaN },
+      box,
+    ]);
+    expect(invalidState).not.toHaveProperty('eyeState');
+    expect(invalidState).not.toHaveProperty('eyeOpenConfidence');
+    expect(invalidConfidence.eyeState).toBe('open');
+    expect(invalidConfidence).not.toHaveProperty('eyeOpenConfidence');
+    expect(legacy).not.toHaveProperty('eyeState');
+  });
+});
 
 describe('face provider status', () => {
   it('names the promoted detectors, their providers, and observed SSD fallback rate', () => {

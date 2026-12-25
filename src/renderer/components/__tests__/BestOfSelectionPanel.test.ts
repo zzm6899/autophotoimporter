@@ -209,6 +209,16 @@ describe('bestOfShortcutAction', () => {
 });
 
 describe('summarizeBestOfReadiness', () => {
+  it('asks for a look at #2 when the clear leader has closed eyes', () => {
+    const base = { size: 1, type: 'photo' as const, extension: '.jpg', reviewScore: 80 };
+    const best: MediaFile = {
+      ...base, path: '/best.jpg', name: 'best.jpg',
+      faceBoxes: [{ x: 0.4, y: 0.2, width: 0.2, height: 0.2, eyeState: 'closed', eyeOpenConfidence: 0.05 }],
+    };
+    const second: MediaFile = { ...base, path: '/second.jpg', name: 'second.jpg' };
+    expect(summarizeBestOfReadiness([best, second], best, second, 120)).toMatchObject({ tone: 'review' });
+  });
+
   it('waits for all page candidates to have quality signals before auto-accepting', () => {
     const best = {
       ...photo('sharp.jpg'),

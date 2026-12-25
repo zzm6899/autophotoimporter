@@ -1,4 +1,6 @@
 import type { CullingGenre, CullConfidence, EventMode, KeeperQuota, MediaFile, PoseKeypoint, PoseKeypoints } from './types';
+import { describeClosedEyes, prominentFaces, summarizeEyeState } from './eye-state';
+import { compareFileNames, findExposureBrackets, findRawJpegPartners, isRawFile, splitBurstByScene, visualHashDistance } from './shot-groups';
 import { COCO_KP, isConventionEventMode, isEnduranceSportsMode, isPeopleFirstEventMode, isSportsEventMode } from './types';
 
 // ---------------------------------------------------------------------------
@@ -77,6 +79,21 @@ export interface ReviewScore {
   reasons: string[];
 }
 
+// Culling a group asks for the same per-file scores many times over. While a
+// synchronous culling pass is active they are computed once per file; outside
+// one nothing is cached, so scores always follow the current profile.
+let scoreCache: { bestShot: Map<MediaFile, number>; genre: Map<MediaFile, GenreScoreBreakdown> } | null = null;
+
+function withScoreCache<T>(run: () => T): T {
+  if (scoreCache) return run();
+  scoreCache = { bestShot: new Map(), genre: new Map() };
+  try {
+    return run();
+  } finally {
+    scoreCache = null;
+  }
+}
+
 function clamp01(value: number | undefined, fallback = 0): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
   return Math.max(0, Math.min(1, value));
@@ -95,6 +112,13 @@ function hasDetectedSubject(file: SubjectSharpnessInput): boolean {
 
 function boxArea(box: Pick<Box, 'width' | 'height'>): number {
   return Math.max(0, box.width) * Math.max(0, box.height);
+}
+
+/** People the photo is about; falls back to the raw count when boxes are absent. */
+function prominentFaceCount(file: Pick<MediaFile, 'faceCount' | 'faceBoxes'>): number {
+  return file.faceBoxes && file.faceBoxes.length > 0
+    ? prominentFaces(file.faceBoxes).length
+    : file.faceCount ?? 0;
 }
 
 /** Confidence that a face box is useful human evidence, not merely a tiny or
@@ -1012,9 +1036,9 @@ export function humanMomentQuality(
   file: Pick<MediaFile, 'faceCount' | 'faceBoxes' | 'faceDetection' | 'personCount' | 'personBoxes' | 'subjectSharpnessScore' | 'sceneAnalysis'>,
 ): number {
   const faceBoxes = file.faceBoxes ?? [];
-  const usableFaceBoxes = faceBoxes.filter((box) => faceBoxEvidence(box, file.faceDetection) >= 0.46);
+  const usableFaceBoxes = prominentFaces(faceBoxes).filter((box) => faceBoxEvidence(box, file.faceDetection) >= 0.46);
   const personBoxes = file.personBoxes ?? [];
-  const faceCount = Math.max(file.faceCount ?? 0, faceBoxes.length);
+  const faceCount = prominentFaceCount(file);
   const personCount = file.personCount ?? personBoxes.length;
   const sharp = Math.min(24, (resolvedSubjectSharpness(file) ?? 0) / 6);
 
@@ -1058,7 +1082,7 @@ export function humanMomentQuality(
 
 export function faceQuality(file: Pick<MediaFile, 'faceCount' | 'faceBoxes' | 'faceDetection' | 'subjectSharpnessScore' | 'sceneAnalysis'>): number {
   const boxes = file.faceBoxes ?? [];
-  const usableBoxes = boxes.filter((box) => faceBoxEvidence(box, file.faceDetection) >= 0.46);
+  const usableBoxes = prominentFaces(boxes).filter((box) => faceBoxEvidence(box, file.faceDetection) >= 0.46);
   // Keep the historical 0..2 weighting while treating an unmeasured eye region
   // as the midpoint rather than the worst possible result.
   const eyeDetails = usableBoxes.map((box) =>
@@ -1203,6 +1227,16 @@ function tiltQuality(value: number | undefined, toleranceDeg: number): number {
 
 /** Pure deterministic score details used by ranking, proposal previews and tests. */
 export function scoreGenre(file: MediaFile, requestedGenre: CullingGenre = 'auto'): GenreScoreBreakdown {
+  // Only the active genre is cached; it is the one a culling pass asks for.
+  const cache = requestedGenre === activeGenre() ? scoreCache?.genre : undefined;
+  const cachedBreakdown = cache?.get(file);
+  if (cachedBreakdown) return cachedBreakdown;
+  const breakdown = computeGenreScore(file, requestedGenre);
+  cache?.set(file, breakdown);
+  return breakdown;
+}
+
+function computeGenreScore(file: MediaFile, requestedGenre: CullingGenre): GenreScoreBreakdown {
   const genre = inferredGenre(file, requestedGenre);
   const scene = file.sceneAnalysis;
   const reasons: string[] = [];
@@ -1215,7 +1249,7 @@ export function scoreGenre(file: MediaFile, requestedGenre: CullingGenre = 'auto
     const moment = clamp01(humanMomentQuality(file) / 125);
     const focus = focusQuality(file);
     quality = face * 0.38 + moment * 0.35 + focus * 0.27;
-    if (moment >= 0.7) reasons.push('strong eye/expression moment');
+    if (moment >= 0.7) reasons.push('clear face and eye detail');
     if (focus >= 0.7) reasons.push('sharp subject');
     if (weakFacePenalty(file) >= 42) cautions.push('uncertain eye/face detail');
   } else if (genre === 'group') {
@@ -1342,6 +1376,14 @@ export function keeperScore(file: MediaFile): number {
 }
 
 export function bestShotScore(file: MediaFile): number {
+  const cachedScore = scoreCache?.bestShot.get(file);
+  if (cachedScore !== undefined) return cachedScore;
+  const score = computeBestShotScore(file);
+  scoreCache?.bestShot.set(file, score);
+  return score;
+}
+
+function computeBestShotScore(file: MediaFile): number {
   const face = faceQuality(file);
   const subject = subjectPresenceQuality(file);
   const subjectSharp = resolvedSubjectSharpness(file) ?? 0;
@@ -1480,6 +1522,96 @@ export function assignSceneBuckets(files: MediaFile[], eventMode: EventMode = 'g
   });
 }
 
+/** How much closed eyes matter: decisive for posed people, minor for peak action. */
+function eyesClosedWeight(): number {
+  if (activeGenre() === 'sports') return 0.15;
+  return activeEventMode === 'stage' ? 0.5 : 1;
+}
+
+interface GroupShotScore {
+  /** bestShotScore adjusted for how the frame compares with its own group. */
+  score: number;
+  closedEyesPenalty: number;
+  exposureNote?: string;
+}
+
+function focusMeasure(file: MediaFile): number | undefined {
+  return resolvedSubjectSharpness(file) ?? (hasDetectedSubject(file) ? undefined : file.sharpnessScore);
+}
+
+function median(values: number[]): number | undefined {
+  if (values.length === 0) return undefined;
+  const sorted = values.slice().sort((a, b) => a - b);
+  const middle = sorted.length >> 1;
+  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+}
+
+/**
+ * Score frames of one comparison group against each other.
+ *
+ * Laplacian sharpness has no absolute scale: an ordinary well-lit preview
+ * measures in the thousands and a badly missed focus still measures in the
+ * hundreds, so the absolute terms of bestShotScore are saturated for both.
+ * Within a group the scene and light are shared, which makes the ratio to the
+ * sharpest frame the useful signal. Exposure and closed eyes are likewise only
+ * judged against the alternatives that actually exist.
+ */
+export function scoreGroupShots(files: readonly MediaFile[]): Map<string, number> {
+  return new Map([...scoreGroup(files)].map(([path, entry]) => [path, entry.score]));
+}
+
+function scoreGroup(files: readonly MediaFile[]): Map<string, GroupShotScore> {
+  const scores = new Map<string, GroupShotScore>();
+  const usable = files.filter((file) => file.pick !== 'rejected');
+  const sharpest = usable.reduce((best, file) => Math.max(best, focusMeasure(file) ?? 0), 0);
+  const clipping = usable
+    .map((file) => file.sceneAnalysis?.highlightClipping)
+    .filter((value): value is number => typeof value === 'number' && Number.isFinite(value));
+  const leastClipped = clipping.length > 1 ? Math.min(...clipping) : undefined;
+  const typicalLuma = median(usable
+    .map((file) => file.sceneAnalysis?.medianLuma)
+    .filter((value): value is number => typeof value === 'number' && Number.isFinite(value)));
+  const eyesWeight = eyesClosedWeight();
+
+  for (const file of files) {
+    let score = bestShotScore(file);
+    const focus = focusMeasure(file);
+    if (files.length > 1 && sharpest >= 20 && typeof focus === 'number') {
+      const stopsSofter = Math.log2(sharpest / Math.max(1, focus));
+      // Frame-to-frame measurement noise is roughly 10%; ignore it.
+      if (stopsSofter > 0.15) score -= Math.min(120, stopsSofter * 60);
+    }
+
+    let exposureNote: string | undefined;
+    const highlights = file.sceneAnalysis?.highlightClipping;
+    if (leastClipped !== undefined && typeof highlights === 'number' && highlights - leastClipped > 0.05) {
+      score -= Math.min(80, (highlights - leastClipped) * 400);
+      if (highlights - leastClipped >= 0.1) exposureNote = 'highlights blown compared with this group';
+    }
+    const luma = file.sceneAnalysis?.medianLuma;
+    if (files.length > 1 && typicalLuma !== undefined && typicalLuma >= 24 && typeof luma === 'number' && luma < typicalLuma * 0.55) {
+      score -= 70;
+      exposureNote = 'much darker than this group';
+    }
+
+    const eyes = summarizeEyeState(file);
+    const closedEyesPenalty = eyes.closed > 0
+      ? (30 + eyes.closedShare * 100) * eyesWeight
+      : 0;
+    if (files.length > 1) score -= closedEyesPenalty;
+    scores.set(file.path, { score: Math.round(score), closedEyesPenalty, exposureNote });
+  }
+  return scores;
+}
+
+/** Relative focus loss: a fixed Laplacian gap is noise at 1500 and huge at 40. */
+function isSofter(best: MediaFile, file: MediaFile): boolean {
+  const bestFocus = resolvedSubjectSharpness(best) ?? 0;
+  const focus = resolvedSubjectSharpness(file) ?? 0;
+  const gap = bestFocus - focus;
+  return (gap >= 28 && focus <= bestFocus * 0.85) || (gap >= 12 && focus <= bestFocus * 0.6);
+}
+
 type RankKey = {
   file: MediaFile;
   manualPick: number;
@@ -1496,6 +1628,10 @@ type RankKey = {
 };
 
 export function rankBestShots(files: MediaFile[]): MediaFile[] {
+  return withScoreCache(() => rankGroup(files, scoreGroup(files)));
+}
+
+function rankGroup(files: MediaFile[], scores: Map<string, GroupShotScore>): MediaFile[] {
   // Pre-compute all scoring functions once per file (Schwartzian transform) so
   // the sort comparator does O(1) field comparisons instead of calling scoring
   // functions on every pivot — important for bursts with hundreds of candidates.
@@ -1504,7 +1640,7 @@ export function rankBestShots(files: MediaFile[]): MediaFile[] {
     manualPick: manualPickRank(file),
     protected: Number(!!file.isProtected),
     rating: file.rating ?? 0,
-    bestShot: bestShotScore(file),
+    bestShot: scores.get(file.path)?.score ?? bestShotScore(file),
     subjectPresence: subjectPresenceQuality(file),
     face: faceQuality(file),
     subjectSharpness: resolvedSubjectSharpness(file) ?? 0,
@@ -1526,7 +1662,7 @@ export function rankBestShots(files: MediaFile[]): MediaFile[] {
     b.sharpness - a.sharpness ||
     b.review - a.review ||
     a.burstIndex - b.burstIndex ||
-    a.file.name.localeCompare(b.file.name),
+    compareFileNames(a.file, b.file),
   );
 
   return keyed.map((k) => k.file);
@@ -1549,6 +1685,7 @@ function proposalComparisonConfidence(
   best: MediaFile | null,
   runnerUp: MediaFile | undefined,
   genre: CullingGenre,
+  scores: Map<string, GroupShotScore>,
 ): AutoCullDecision['confidence'] {
   if (!best || !runnerUp) return 'low';
   if (
@@ -1563,7 +1700,7 @@ function proposalComparisonConfidence(
   const runnerAnalysis = scoreGenre(runnerUp, genre);
   const evidence = Math.min(bestAnalysis.confidence, runnerAnalysis.confidence);
   if (evidence < 0.5) return 'low';
-  const scoreGap = Math.max(0, bestShotScore(best) - bestShotScore(runnerUp));
+  const scoreGap = Math.max(0, scores.get(best.path)!.score - scores.get(runnerUp.path)!.score);
   const genreGap = Math.max(0, bestAnalysis.score - runnerAnalysis.score);
   if (scoreGap >= 72 && (genreGap >= 16 || evidence >= 0.82)) return 'high';
   if (scoreGap >= 28 || genreGap >= 18) return 'medium';
@@ -1611,7 +1748,7 @@ function faceUsabilityScore(file: Pick<MediaFile, 'faceCount' | 'faceBoxes' | 'f
   if (faceCount <= 0) return 0;
   if (boxes.length === 0) return file.faceDetection === 'estimated' ? 0.42 : 0.58;
 
-  const usableBoxes = boxes.filter((box) => faceBoxEvidence(box, file.faceDetection) >= 0.46);
+  const usableBoxes = prominentFaces(boxes).filter((box) => faceBoxEvidence(box, file.faceDetection) >= 0.46);
   if (usableBoxes.length === 0) return 0.5;
 
   const usable = usableBoxes.reduce((sum, box) => {
@@ -1626,9 +1763,9 @@ function faceUsabilityScore(file: Pick<MediaFile, 'faceCount' | 'faceBoxes' | 'f
 }
 
 function groupCoverageQuality(file: Pick<MediaFile, 'faceCount' | 'faceBoxes' | 'faceDetection' | 'personCount' | 'personBoxes' | 'subjectSharpnessScore'>): number {
-  const faceBoxes = file.faceBoxes ?? [];
+  const faceBoxes = prominentFaces(file.faceBoxes);
   const personBoxes = file.personBoxes ?? [];
-  const faceCount = file.faceCount ?? faceBoxes.length;
+  const faceCount = prominentFaceCount(file);
   const personCount = file.personCount ?? personBoxes.length;
   if (faceCount < 2 && personCount < 2) return 0;
 
@@ -1651,7 +1788,7 @@ function weakFacePenalty(file: Pick<MediaFile, 'faceCount' | 'faceBoxes' | 'face
   const boxes = file.faceBoxes ?? [];
   const faceCount = file.faceCount ?? boxes.length;
   if (faceCount <= 0) return 0;
-  const eyeAssessable = boxes.filter((box) => faceBoxCanJudgeEyes(box, file.faceDetection));
+  const eyeAssessable = prominentFaces(boxes).filter((box) => faceBoxCanJudgeEyes(box, file.faceDetection));
   // A weak/tiny match is uncertain detection evidence, not evidence of a blink
   // or bad expression. It must never independently create a reject penalty.
   if (eyeAssessable.length === 0) return 0;
@@ -1679,13 +1816,18 @@ function detailStoryQuality(file: MediaFile): number {
 }
 
 export function explainBestShotSelection(files: MediaFile[]): BestShotExplanation | null {
-  const ranked = rankBestShots(files).filter(isAutoBestCandidate);
+  return withScoreCache(() => explainGroup(files));
+}
+
+function explainGroup(files: MediaFile[]): BestShotExplanation | null {
+  const scores = scoreGroup(files);
+  const ranked = rankGroup(files, scores).filter(isAutoBestCandidate);
   const best = ranked[0];
   if (!best) return null;
 
   const runnerUp = ranked[1];
-  const bestScore = bestShotScore(best);
-  const runnerUpScore = runnerUp ? bestShotScore(runnerUp) : undefined;
+  const bestScore = scores.get(best.path)!.score;
+  const runnerUpScore = runnerUp ? scores.get(runnerUp.path)!.score : undefined;
   const scoreGap = runnerUpScore === undefined ? bestScore : bestScore - runnerUpScore;
   const confidence = scoreGapConfidence(scoreGap);
   const wins: string[] = [];
@@ -1703,6 +1845,12 @@ export function explainBestShotSelection(files: MediaFile[]): BestShotExplanatio
   if (runnerUp && scoreGap < 0) pushUnique(cautions, 'Runner-up has a higher raw score');
   if (best.isProtected) pushUnique(wins, 'Protected file');
   if ((best.rating ?? 0) > 0) pushUnique(wins, `${best.rating}-star rating`);
+
+  const bestEyes = summarizeEyeState(best);
+  const runnerEyes = runnerUp ? describeClosedEyes(summarizeEyeState(runnerUp)) : undefined;
+  if (bestEyes.open > 0 && bestEyes.closed === 0 && runnerEyes) pushUnique(wins, `Eyes open (#2: ${runnerEyes})`);
+  const bestClosed = describeClosedEyes(bestEyes);
+  if (bestClosed) pushUnique(cautions, `Top pick: ${bestClosed}`);
 
   const bestHuman = humanMomentQuality(best);
   const runnerHuman = runnerUp ? humanMomentQuality(runnerUp) : 0;
@@ -1829,7 +1977,7 @@ function genreComparisonReasons(best: MediaFile, candidate: MediaFile): string[]
 }
 
 function weakestFaceSignal(file: Pick<MediaFile, 'faceBoxes' | 'faceDetection'>): number {
-  const boxes = (file.faceBoxes ?? []).filter((box) => faceBoxCanJudgeEyes(box, file.faceDetection));
+  const boxes = prominentFaces(file.faceBoxes).filter((box) => faceBoxCanJudgeEyes(box, file.faceDetection));
   if (boxes.length === 0) return 0.5;
   return Math.min(...boxes.map((box) => {
     const eye = eyeDetailSignal(box);
@@ -1938,8 +2086,11 @@ function autoCullGroupWithActiveProfile(
   files: MediaFile[],
   options: AutoCullOptions,
   useFaceIdentityCoverage = false,
+  includeExplanation = true,
 ): AutoCullDecision {
-  const ranked = rankBestShots(files);
+  const scores = scoreGroup(files);
+  const scoreOf = (file: MediaFile): number => scores.get(file.path)!.score;
+  const ranked = rankGroup(files, scores);
   const activeMode = getReviewProfile();
   const best = ranked.find((file) =>
     isAutoBestCandidate(file) &&
@@ -1953,20 +2104,22 @@ function autoCullGroupWithActiveProfile(
   addQuotaKeepers(ranked, keep, options);
   for (const path of keep) reasons[path] = path === best.path ? ['best shot'] : ['quota keeper'];
   if (useFaceIdentityCoverage) addFaceIdentityCoverageKeepers(ranked, keep, reasons);
-  const bestScore = bestShotScore(best);
+  const bestScore = scoreOf(best);
   const second = ranked.find((file) => file.path !== best.path && isAutoBestCandidate(file));
   // When there is no eligible runner-up the gap is meaningless — treat as 0
   // so scoreGapConfidence returns 'low' rather than inflating against a score of 0.
-  const secondScore = second ? bestShotScore(second) : bestScore;
+  const secondScore = second ? scoreOf(second) : bestScore;
   const gap = second ? bestScore - secondScore : 0;
   const confidence = options.confidence ?? 'balanced';
   const requiredReasons = confidence === 'conservative' ? 4 : confidence === 'aggressive' ? 1 : 2;
   const scoreGapThreshold = confidence === 'conservative' ? 92 : confidence === 'aggressive' ? 48 : 72;
   const blurGapThreshold = confidence === 'conservative' ? 58 : confidence === 'aggressive' ? 24 : 38;
   const groupMode = options.groupPhotoEveryoneGood;
-  const bestFaceCount = best.faceCount ?? best.faceBoxes?.length ?? 0;
+  const bestFaceCount = prominentFaceCount(best);
   const bestPersonCount = best.personCount ?? best.personBoxes?.length ?? 0;
   const bestWeakestFace = weakestFaceSignal(best);
+  const bestEyes = summarizeEyeState(best);
+  const brackets = findExposureBrackets(files);
 
   for (const file of files) {
     if (file.path === best.path) continue;
@@ -1991,22 +2144,38 @@ function autoCullGroupWithActiveProfile(
         : 'cosplay subject detection inconclusive'];
       continue;
     }
-    if (confidence !== 'aggressive' && isDetailStoryKeeper(file)) {
+    const bracketSize = brackets.get(file.path);
+    if (bracketSize) {
+      reasons[file.path] = [`part of a ${bracketSize}-frame exposure bracket`];
+      continue;
+    }
+    const repeatsBest = (visualHashDistance(best.visualHash, file.visualHash) ?? Number.POSITIVE_INFINITY) <= 8;
+    if (confidence !== 'aggressive' && !repeatsBest && isDetailStoryKeeper(file)) {
       keep.add(file.path);
       reasons[file.path] = ['detail/story keeper'];
       continue;
     }
     if (keep.has(file.path)) continue;
-    const fileScore = bestShotScore(file);
+    const fileScore = scoreOf(file);
     const fileReasons: string[] = [];
     const bestHumanMoment = humanMomentQuality(best);
     const fileHumanMoment = humanMomentQuality(file);
-    const fileFaceCount = file.faceCount ?? file.faceBoxes?.length ?? 0;
+    const fileFaceCount = prominentFaceCount(file);
     const filePersonCount = file.personCount ?? file.personBoxes?.length ?? 0;
     const weakFace = weakestFaceSignal(file);
     const filePresence = assessSubjectPresence(file);
     const trustworthyFaceQuality = filePresence.confidence !== 'uncertain';
+    const fileEyes = summarizeEyeState(file);
+    const closedEyes = describeClosedEyes(fileEyes);
+    // Only a comparably sharp frame known to have more open eyes makes a blink
+    // a reason to reject.
+    const betterEyes = closedEyes !== undefined && bestEyes.open > 0 &&
+      !isSofter(file, best) &&
+      fileEyes.closedShare - bestEyes.closedShare >= 0.1;
+    if (betterEyes) fileReasons.push(closedEyes);
     if (file.blurRisk === 'high') fileReasons.push('high blur risk');
+    const exposureNote = scores.get(file.path)!.exposureNote;
+    if (exposureNote) fileReasons.push(exposureNote);
     if (trustworthyFaceQuality && faceQuality(best) - faceQuality(file) >= 42) fileReasons.push('weaker face/eye detail');
     if (trustworthyFaceQuality && bestHumanMoment - fileHumanMoment >= 28) fileReasons.push('weaker eye/expression detail');
     if (bestFaceCount >= 2 && bestFaceCount - fileFaceCount >= 1) fileReasons.push('missing group faces');
@@ -2017,20 +2186,25 @@ function autoCullGroupWithActiveProfile(
       (fileFaceCount < bestFaceCount || (fileFaceCount <= 0 && filePersonCount < bestPersonCount))) {
       fileReasons.push('everyone-good miss');
     }
-    if ((resolvedSubjectSharpness(best) ?? 0) - (resolvedSubjectSharpness(file) ?? 0) >= 28) fileReasons.push('softer subject');
+    if (isSofter(best, file)) fileReasons.push('softer subject');
     if ((best.reviewScore ?? 0) - (file.reviewScore ?? 0) >= 22) fileReasons.push('lower review score');
     for (const reason of genreComparisonReasons(best, file)) pushUnique(fileReasons, reason);
     if (bestScore - fileScore >= scoreGapThreshold) fileReasons.push('lower best-shot score');
     const enoughReasons = fileReasons.length >= requiredReasons &&
       (confidence !== 'conservative' || bestScore - fileScore >= 60);
     const independentFaceOnlyFailure = file.blurRisk === 'high' ||
-      (resolvedSubjectSharpness(best) ?? 0) - (resolvedSubjectSharpness(file) ?? 0) >= 28 ||
+      isSofter(best, file) ||
+      betterEyes ||
       (file.reviewScore !== undefined && (best.reviewScore ?? 0) - file.reviewScore >= 22) ||
       (trustworthyFaceQuality && bestHumanMoment - fileHumanMoment >= 28);
     const faceOnlySafe = filePresence.bodySource !== 'face-inferred' || independentFaceOnlyFailure;
     const uncertainEvidenceSafe = filePresence.confidence !== 'uncertain' || independentFaceOnlyFailure;
     if (uncertainEvidenceSafe && faceOnlySafe &&
-      (enoughReasons || (file.blurRisk === 'high' && bestScore - fileScore >= blurGapThreshold))) {
+      (enoughReasons ||
+        // One decisive, measured defect against a clean alternative is enough.
+        (confidence !== 'conservative' && betterEyes && eyesClosedWeight() === 1 &&
+          fileEyes.closed > fileEyes.open && bestScore - fileScore >= scoreGapThreshold * 0.75) ||
+        (file.blurRisk === 'high' && bestScore - fileScore >= blurGapThreshold))) {
       reject.add(file.path);
       reasons[file.path] = fileReasons;
     }
@@ -2042,8 +2216,73 @@ function autoCullGroupWithActiveProfile(
     reject: [...reject],
     confidence: scoreGapConfidence(gap),
     reasons,
-    bestExplanation: explainBestShotSelection(files) ?? undefined,
+    bestExplanation: includeExplanation ? explainGroup(files) ?? undefined : undefined,
   };
+}
+
+/**
+ * Cull one declared group: RAW+JPEG pairs are judged as a single shot, and a
+ * burst that ran across several scenes is judged scene by scene.
+ */
+function autoCullShots(files: MediaFile[], options: AutoCullOptions, isDeclaredComparison: boolean): AutoCullDecision {
+  const { leaders, followers } = collapseShotPairs(files);
+  const scenes = isDeclaredComparison && leaders[0]?.burstId
+    ? splitBurstByScene(leaders, isDifferentPerson)
+    : [leaders];
+  const decisions = scenes.map((scene) => autoCullGroupWithActiveProfile(scene, options, isDeclaredComparison));
+  const winners = decisions.map((decision) => decision.best).filter((best): best is MediaFile => !!best);
+  const best = winners.length > 1 ? rankBestShots(winners)[0] : winners[0] ?? null;
+  const main = decisions.find((decision) => decision.best === best) ?? decisions[0];
+  const keep = decisions.flatMap((decision) => decision.keep);
+  const reject = decisions.flatMap((decision) => decision.reject);
+  const reasons = Object.assign({}, ...decisions.map((decision) => decision.reasons)) as Record<string, string[]>;
+  const kept = new Set(keep);
+  const rejected = new Set(reject);
+  for (const [path, leader] of followers) {
+    if (isMandatoryKeeper(leader)) continue;
+    if (kept.has(leader.path)) keep.push(path);
+    else if (rejected.has(leader.path)) reject.push(path);
+    else continue;
+    reasons[path] = [`RAW+JPEG pair with ${displayName(leader)}`];
+  }
+  return { ...main, best, keep, reject, reasons };
+}
+
+/**
+ * One file per shutter press. The follower inherits its leader's decision, so
+ * a cull never splits a RAW from its JPEG. Files the photographer has already
+ * rejected stay on their own: that decision applies to that file only.
+ */
+function collapseShotPairs(files: MediaFile[]): { leaders: MediaFile[]; followers: Map<string, MediaFile> } {
+  const partners = findRawJpegPartners(files.filter((file) => file.pick !== 'rejected'));
+  const followers = new Map<string, MediaFile>();
+  if (partners.size === 0) return { leaders: files, followers };
+  const priority = (file: MediaFile): number =>
+    (isMandatoryKeeper(file) ? 4 : 0) +
+    (hasCullingAnalysis(file) ? 2 : 0) +
+    // Lead with the same half throughout a burst: RAW and JPEG previews differ
+    // in size, which alone changes measured sharpness.
+    (isRawFile(file) ? 0 : 1);
+  for (const file of files) {
+    const partner = partners.get(file.path);
+    if (!partner || followers.has(partner.path) || followers.has(file.path)) continue;
+    if (isMandatoryKeeper(file) && isMandatoryKeeper(partner)) continue;
+    if (priority(partner) > priority(file)) followers.set(file.path, partner);
+    else followers.set(partner.path, file);
+  }
+  return { leaders: files.filter((file) => !followers.has(file.path)), followers };
+}
+
+/** True only when two solo portraits clearly show different people. */
+export function isDifferentPerson(a: MediaFile, b: MediaFile): boolean {
+  if (!a.faceEmbedding || !b.faceEmbedding) return false;
+  if (prominentFaceCount(a) !== 1 || prominentFaceCount(b) !== 1) return false;
+  if (a.faceGroupId && a.faceGroupId === b.faceGroupId) return false;
+  const left = deserializeEmbedding(a.faceEmbedding);
+  const right = deserializeEmbedding(b.faceEmbedding);
+  // SFace treats 0.363 as the same person; stay well below it so a turned head
+  // does not read as somebody else.
+  return !!left && !!right && left.length === right.length && cosineSimilarity(left, right) < 0.2;
 }
 
 export function autoCullGroup(files: MediaFile[], options: AutoCullOptions = {}): AutoCullDecision {
@@ -2058,7 +2297,7 @@ export function autoCullGroup(files: MediaFile[], options: AutoCullOptions = {})
       (!!burstId && files.every((file) => file.burstId === burstId)) ||
       (!!visualGroupId && files.every((file) => file.visualGroupId === visualGroupId))
     );
-    return autoCullGroupWithActiveProfile(files, options, isDeclaredComparison);
+    return withScoreCache(() => autoCullShots(files, options, isDeclaredComparison));
   } finally {
     configureReviewProfile(previousMode);
     configureCullingGenre(previousGenre);
@@ -3021,7 +3260,7 @@ export function bestInGroup(files: MediaFile[]): MediaFile | null {
 // ---------------------------------------------------------------------------
 
 export interface KeeperTargetOptions {
-  /** Hard cap on how many files to keep. */
+  /** Hard cap on how many shots to keep. A RAW+JPEG pair is one shot. */
   target: number;
   /** Retune scoring for a sports/event mode while selecting. */
   eventMode?: EventMode;
@@ -3033,7 +3272,8 @@ export interface KeeperTargetOptions {
    * Max perceptual-hash Hamming distance (out of 64 bits) for two frames to be
    * treated as visual near-duplicates. Catches consecutive identical frames and
    * RAW+JPEG pairs even when burst detection missed them (e.g. RAW files with no
-   * parseable timestamp). 0 disables hash dedup. Default 8.
+   * parseable timestamp). Frames known to be taken minutes apart are never
+   * duplicates, however alike the composition. 0 disables hash dedup. Default 8.
    */
   dedupeHashDistance?: number;
 }
@@ -3042,6 +3282,7 @@ export interface KeeperTargetResult {
   keep: string[];
   reject: string[];
   target: number;
+  /** Kept shots; `keep` also lists the other half of any RAW+JPEG pair. */
   kept: number;
   /** Always-kept files (protected / rated / manually selected). */
   mandatory: number;
@@ -3051,10 +3292,18 @@ export interface KeeperTargetResult {
   dedupedNearDuplicates: number;
 }
 
-function diversityKey(file: MediaFile): string {
-  return file.burstId
-    ?? file.visualGroupId
-    ?? `solo:${file.path}`;
+/** Comparison groups used to spread a keeper budget across the shoot. */
+function diversityGroups(files: MediaFile[]): Array<{ key: string; files: MediaFile[] }> {
+  const groups = new Map<string, MediaFile[]>();
+  for (const file of files) {
+    const key = file.burstId ? `burst:${file.burstId}` : file.visualGroupId ? `visual:${file.visualGroupId}` : `solo:${file.path}`;
+    const group = groups.get(key);
+    if (group) group.push(file);
+    else groups.set(key, [file]);
+  }
+  return [...groups].flatMap(([key, group]) => key.startsWith('burst:') && group.length > 1
+    ? splitBurstByScene(group, isDifferentPerson).map((scene, index) => ({ key: `${key}#${index}`, files: scene }))
+    : [{ key, files: group }]);
 }
 
 function isMandatoryKeeper(file: MediaFile): boolean {
@@ -3077,119 +3326,153 @@ function parseVisualHash(hash: string | undefined): { hi: number; lo: number } |
   return { hi: hi >>> 0, lo: lo >>> 0 };
 }
 
+type Hash64 = { hi: number; lo: number };
+
+const hashDistance = (a: Hash64, b: Hash64): number => popcount32(a.hi ^ b.hi) + popcount32(a.lo ^ b.lo);
+
+/** A backdrop, podium or stage repeats all day; a duplicate is a repeat of the moment. */
+const NEAR_DUPLICATE_WINDOW_MS = 2 * 60_000;
+
 /**
  * Tracks the perceptual hashes of frames already kept so visual near-duplicates
- * can be suppressed regardless of burst/group metadata. Metric search checks
- * every Hamming-neighbourhood exactly, including hashes whose first differing
- * bit puts them in a numerically distant top-byte bucket.
+ * can be suppressed regardless of burst/group metadata. Dated frames are only
+ * compared with frames kept around the same time, which keeps a full card
+ * near-linear; frames without a timestamp are compared with everything.
  */
 class NearDuplicateIndex {
-  private readonly index = new MetricSearchIndex<{ hi: number; lo: number }, true>(
-    (a, b) => popcount32(a.hi ^ b.hi) + popcount32(a.lo ^ b.lo),
-  );
+  private readonly byWindow = new Map<number, Array<Hash64 & { timestamp: number }>>();
+  private readonly undated = new MetricSearchIndex<Hash64, true>(hashDistance);
+  private readonly all: MetricSearchIndex<Hash64, true> | null;
 
-  constructor(private readonly threshold: number) {}
-
-  isNearDuplicate(h: { hi: number; lo: number }): boolean {
-    if (this.threshold <= 0) return false;
-    return this.index.findWithin(h, this.threshold).length > 0;
+  constructor(private readonly threshold: number, hasUndatedFrames: boolean) {
+    this.all = hasUndatedFrames ? new MetricSearchIndex<Hash64, true>(hashDistance) : null;
   }
 
-  add(h: { hi: number; lo: number }): void {
-    this.index.add(h, true);
+  isNearDuplicate(h: Hash64, timestamp: number | undefined): boolean {
+    if (this.threshold <= 0) return false;
+    if (timestamp === undefined) return !!this.all && this.all.findWithin(h, this.threshold).length > 0;
+    const window = Math.floor(timestamp / NEAR_DUPLICATE_WINDOW_MS);
+    for (let key = window - 1; key <= window + 1; key++) {
+      for (const kept of this.byWindow.get(key) ?? []) {
+        if (Math.abs(kept.timestamp - timestamp) <= NEAR_DUPLICATE_WINDOW_MS &&
+          hashDistance(kept, h) <= this.threshold) return true;
+      }
+    }
+    return this.undated.findWithin(h, this.threshold).length > 0;
+  }
+
+  add(h: Hash64, timestamp: number | undefined): void {
+    if (this.threshold <= 0) return;
+    this.all?.add(h, true);
+    if (timestamp === undefined) {
+      this.undated.add(h, true);
+      return;
+    }
+    const window = Math.floor(timestamp / NEAR_DUPLICATE_WINDOW_MS);
+    const kept = this.byWindow.get(window);
+    if (kept) kept.push({ ...h, timestamp });
+    else this.byWindow.set(window, [{ ...h, timestamp }]);
   }
 }
 
 export function selectKeepersToTarget(files: MediaFile[], options: KeeperTargetOptions): KeeperTargetResult {
-  const target = Math.max(0, Math.floor(options.target));
-  const perGroupCap = Math.max(1, Math.floor(options.perGroupCap ?? 1));
-  const hashThreshold = Math.max(0, Math.floor(options.dedupeHashDistance ?? 8));
   const prevProfile = getReviewProfile();
   const prevGenre = getCullingGenre();
   if (options.eventMode) configureReviewProfile(options.eventMode);
   if (options.genre) configureCullingGenre(options.genre);
-
   try {
-    const keep = new Set<string>();
-    const groupCount = new Map<string, number>();
-    const hashIndex = new NearDuplicateIndex(hashThreshold);
-    let mandatoryCount = 0;
-    let dedupedNearDuplicates = 0;
-
-    const recordHash = (file: MediaFile): void => {
-      const h = parseVisualHash(file.visualHash);
-      if (h) hashIndex.add(h);
-    };
-
-    // 1. Always keep protected / rated / manually selected — even past target.
-    for (const file of files) {
-      if (file.pick === 'rejected') continue;
-      if (isMandatoryKeeper(file)) {
-        keep.add(file.path);
-        const key = diversityKey(file);
-        groupCount.set(key, (groupCount.get(key) ?? 0) + 1);
-        recordHash(file);
-        mandatoryCount++;
-      }
-    }
-
-    // 2. Rank the remaining candidates by keeper score (sports-aware if set).
-    const candidates = files
-      .filter((file) => file.pick !== 'rejected' && !keep.has(file.path))
-      .map((file) => ({ file, score: keeperScore(file), key: diversityKey(file), hash: parseVisualHash(file.visualHash) }))
-      .sort((a, b) => b.score - a.score || a.file.name.localeCompare(b.file.name));
-
-    const take = (cand: typeof candidates[number]): void => {
-      keep.add(cand.file.path);
-      groupCount.set(cand.key, (groupCount.get(cand.key) ?? 0) + 1);
-      if (cand.hash) hashIndex.add(cand.hash);
-    };
-
-    // 3. First pass — one (perGroupCap) best frame per group AND not a visual
-    //    near-duplicate of an already-kept frame. This is what stops 7 nearly
-    //    identical RAW frames (or RAW+JPEG pairs) all surviving the cull.
-    for (const cand of candidates) {
-      if (keep.size >= target) break;
-      if ((groupCount.get(cand.key) ?? 0) >= perGroupCap) continue;
-      if (cand.hash && hashIndex.isNearDuplicate(cand.hash)) { dedupedNearDuplicates++; continue; }
-      take(cand);
-    }
-
-    // 4. Second pass — if the budget isn't met, relax the per-group cap but keep
-    //    suppressing visual near-duplicates so we add genuinely different frames.
-    if (keep.size < target) {
-      for (const cand of candidates) {
-        if (keep.size >= target) break;
-        if (keep.has(cand.file.path)) continue;
-        if (cand.hash && hashIndex.isNearDuplicate(cand.hash)) continue;
-        take(cand);
-      }
-    }
-
-    // 5. Final pass — only if STILL short of budget, fill with the next best
-    //    frames regardless of similarity so the requested count is honoured.
-    if (keep.size < target) {
-      for (const cand of candidates) {
-        if (keep.size >= target) break;
-        if (keep.has(cand.file.path)) continue;
-        take(cand);
-      }
-    }
-
-    const reject = files.filter((file) => !keep.has(file.path)).map((file) => file.path);
-    return {
-      keep: [...keep],
-      reject,
-      target,
-      kept: keep.size,
-      mandatory: mandatoryCount,
-      groups: groupCount.size,
-      dedupedNearDuplicates,
-    };
+    return withScoreCache(() => fillKeeperTarget(files, options));
   } finally {
     configureReviewProfile(prevProfile);
     configureCullingGenre(prevGenre);
   }
+}
+
+function fillKeeperTarget(files: MediaFile[], options: KeeperTargetOptions): KeeperTargetResult {
+  const target = Math.max(0, Math.floor(options.target));
+  const perGroupCap = Math.max(1, Math.floor(options.perGroupCap ?? 1));
+  const hashThreshold = Math.max(0, Math.floor(options.dedupeHashDistance ?? 8));
+  const { leaders, followers } = collapseShotPairs(files);
+  const keep = new Set<string>();
+  const groupCount = new Map<string, number>();
+  const nearDuplicates = new Set<string>();
+  let mandatoryCount = 0;
+
+  const candidates = diversityGroups(leaders).flatMap(({ key, files: group }) => {
+    const scores = group.length > 1 ? scoreGroup(group) : undefined;
+    return group
+      .filter((file) => file.pick !== 'rejected')
+      .map((file) => ({
+        file,
+        key,
+        // Rank against the frame's own group as well as across the shoot.
+        score: keeperScore(file) + (scores ? scores.get(file.path)!.score - bestShotScore(file) : 0),
+        hash: parseVisualHash(file.visualHash),
+        timestamp: captureTimestamp(file),
+      }));
+  });
+
+  const hashIndex = new NearDuplicateIndex(hashThreshold, candidates.some((cand) => cand.timestamp === undefined));
+  const take = (cand: typeof candidates[number]): void => {
+    keep.add(cand.file.path);
+    groupCount.set(cand.key, (groupCount.get(cand.key) ?? 0) + 1);
+    if (cand.hash) hashIndex.add(cand.hash, cand.timestamp);
+  };
+
+  // 1. Always keep protected / rated / manually selected — even past target.
+  for (const cand of candidates) {
+    if (!isMandatoryKeeper(cand.file)) continue;
+    take(cand);
+    mandatoryCount++;
+  }
+
+  // 2. Rank the remaining candidates by keeper score (sports-aware if set).
+  const optional = candidates
+    .filter((cand) => !keep.has(cand.file.path))
+    .sort((a, b) => b.score - a.score ||
+      (focusMeasure(b.file) ?? 0) - (focusMeasure(a.file) ?? 0) ||
+      compareFileNames(a.file, b.file));
+
+  // 3. First pass — one (perGroupCap) best frame per group AND not a visual
+  //    near-duplicate of an already-kept frame. This is what stops 7 nearly
+  //    identical RAW frames all surviving the cull.
+  for (const cand of optional) {
+    if (keep.size >= target) break;
+    if ((groupCount.get(cand.key) ?? 0) >= perGroupCap) continue;
+    if (cand.hash && hashIndex.isNearDuplicate(cand.hash, cand.timestamp)) { nearDuplicates.add(cand.file.path); continue; }
+    take(cand);
+  }
+
+  // 4. Second pass — if the budget isn't met, relax the per-group cap but keep
+  //    suppressing visual near-duplicates so we add genuinely different frames.
+  for (const cand of optional) {
+    if (keep.size >= target) break;
+    // The kept set only grows, so an earlier duplicate is still one.
+    if (keep.has(cand.file.path) || nearDuplicates.has(cand.file.path)) continue;
+    if (cand.hash && hashIndex.isNearDuplicate(cand.hash, cand.timestamp)) continue;
+    take(cand);
+  }
+
+  // 5. Final pass — only if STILL short of budget, fill with the next best
+  //    frames regardless of similarity so the requested count is honoured.
+  for (const cand of optional) {
+    if (keep.size >= target) break;
+    if (!keep.has(cand.file.path)) take(cand);
+  }
+
+  const kept = keep.size;
+  for (const [path, leader] of followers) {
+    if (keep.has(leader.path)) keep.add(path);
+  }
+  return {
+    keep: [...keep],
+    reject: files.filter((file) => !keep.has(file.path)).map((file) => file.path),
+    target,
+    kept,
+    mandatory: mandatoryCount,
+    groups: groupCount.size,
+    dedupedNearDuplicates: nearDuplicates.size,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -3321,10 +3604,15 @@ function stableGroupEntries(files: MediaFile[], visualHashDistance: number): Arr
     else bursts.set(file.burstId, [file]);
   }
   for (const [id, group] of [...bursts].sort(([a], [b]) => a.localeCompare(b))) {
-    const available = group.filter((file) => !assigned.has(file.path));
-    if (available.length < 2) continue;
-    available.forEach((file) => assigned.add(file.path));
-    groups.push({ id: `burst:${id}`, kind: 'burst', files: available });
+    let part = 0;
+    for (const scene of splitBurstByScene(group, isDifferentPerson)) {
+      // A lone frame is still the burst's only one of a recurring person.
+      const recurring = (scene[0].faceGroupSize ?? 0) > 1 && matchedFaceEmbeddingCount(scene[0]) > 0;
+      if (scene.length < 2 && (group.length < 2 || !recurring)) continue;
+      part++;
+      scene.forEach((file) => assigned.add(file.path));
+      groups.push({ id: part === 1 ? `burst:${id}` : `burst:${id}#${part}`, kind: 'burst', files: scene });
+    }
   }
 
   const availableForVisual = files.filter((file) => !assigned.has(file.path) && file.visualHash);
@@ -3360,149 +3648,183 @@ export function buildAutoCullProposal(
   configureCullingGenre(genre);
 
   try {
-    const eligible = files.filter((file) =>
-      file.type === 'photo' &&
-      (!options.skipDuplicates || !file.duplicate),
-    );
-    const groups = stableGroupEntries(eligible, Math.max(0, Math.floor(options.visualHashDistance ?? 8)));
-    const aggregate: Record<AutoCullProposalDisposition, string[]> = {
-      keep: [], reject: [], uncertain: [], unanalysed: [],
-    };
-    const reasons: Record<string, string[]> = {};
-    const proposalGroups: AutoCullProposalGroup[] = [];
-
-    for (const group of groups) {
-      const analysisReadyByPath = new Map(group.files.map((file) => [
-        file.path,
-        hasCullingAnalysis(file),
-      ]));
-      const decisionReadyByPath = new Map(group.files.map((file) => [
-        file.path,
-        isAutoCullProposalEligible(file, eventMode),
-      ]));
-      const groupAnalysisComplete = group.files.length === 1 ||
-        group.files.every((file) => decisionReadyByPath.get(file.path));
-      const ranked = rankBestShots(group.files);
-      const decision = group.files.length > 1
-        ? autoCullGroupWithActiveProfile(group.files, options, group.kind === 'burst' || group.kind === 'visual')
-        : null;
-      const best = decision?.best ?? ranked.find(isAutoBestCandidate) ?? null;
-      // Include a soft/blurred runner-up in confidence measurement: it may be
-      // ineligible as a keeper precisely because the comparison evidence is
-      // strong. Manual rejects remain explicit and are not used as runners.
-      const runnerUp = ranked.find((file) => file.path !== best?.path && file.pick !== 'rejected');
-      const comparisonConfidence = proposalComparisonConfidence(best, runnerUp, genre);
-      const decisionRejects = new Set(decision?.reject ?? []);
-      const decisionKeeps = new Set(decision?.keep ?? []);
-      const items: AutoCullProposalItem[] = [];
-      const bestExposure = best?.exposureValue;
-
-      for (const file of ranked) {
-        const analysis = scoreGenre(file, genre);
-        const subjectPresence = assessSubjectPresence(file);
-        let disposition: AutoCullProposalDisposition;
-        const itemReasons: string[] = [];
-
-        if (file.pick === 'rejected') {
-          disposition = 'reject';
-          itemReasons.push('manual reject');
-        } else if (isMandatoryKeeper(file)) {
-          disposition = 'keep';
-          itemReasons.push('manual/protected keeper');
-        } else if (!analysisReadyByPath.get(file.path)) {
-          disposition = 'unanalysed';
-          itemReasons.push('quality analysis not available');
-        } else if (!decisionReadyByPath.get(file.path) &&
-          (isSportsEventMode(eventMode) || isPeopleFirstEventMode(eventMode))) {
-          // The analysis completed, but its subject evidence is intentionally
-          // insufficient for an automatic decision. Report that distinction
-          // instead of misleading the photographer that analysis never ran.
-          disposition = 'uncertain';
-          if (subjectPresence.confidence === 'uncertain' &&
-              subjectPresence.faceCount > 0 && subjectPresence.personCount === 0) {
-            itemReasons.push('weak/tiny face evidence cannot support an automatic decision');
-          } else if (subjectPresence.confidence === 'probable') {
-            itemReasons.push('uncorroborated subject evidence cannot support an automatic decision');
-          } else {
-            itemReasons.push('subject detection inconclusive — manual review required');
-          }
-        } else if (!groupAnalysisComplete) {
-          // Never reject a completed frame against an incompletely analysed
-          // neighbour. The missing evidence could still change which member is
-          // best, so completed members remain visible but unchanged.
-          disposition = 'uncertain';
-          itemReasons.push('comparison group is still being analysed');
-        } else if (['uncertain', 'probable'].includes(subjectPresence.confidence) &&
-          (isSportsEventMode(eventMode) || isPeopleFirstEventMode(eventMode))) {
-          disposition = 'uncertain';
-          itemReasons.push(subjectPresence.confidence === 'uncertain' &&
-            subjectPresence.faceCount > 0 && subjectPresence.personCount === 0
-            ? 'weak/tiny face evidence cannot support an automatic decision'
-            : 'uncorroborated subject evidence cannot support an automatic decision');
-        } else if (hasDetectedSubject(file) && (subjectFocusConfidence(file) ?? 0) < 0.2) {
-          disposition = 'uncertain';
-          itemReasons.push('subject focus confidence too low for an automatic decision');
-        } else if (file.path !== best?.path &&
-          typeof bestExposure === 'number' && typeof file.exposureValue === 'number' &&
-          Math.abs(file.exposureValue - bestExposure) >= 0.7) {
-          // Exposure brackets may share the same perceptual hash yet carry
-          // different recoverable highlight/shadow detail. Keep them visible
-          // for review instead of treating one as a redundant frame.
-          disposition = 'uncertain';
-          itemReasons.push(`distinct exposure variant (${Math.abs(file.exposureValue - bestExposure).toFixed(1)} EV)`);
-          itemReasons.push(...analysis.cautions);
-        } else if (decisionRejects.has(file.path) && comparisonConfidence !== 'low' && analysis.confidence >= 0.5) {
-          disposition = 'reject';
-          itemReasons.push(...(decision?.reasons[file.path] ?? ['lower-ranked repeat']));
-        } else if (group.kind === 'standalone') {
-          disposition = 'uncertain';
-          itemReasons.push('no comparable burst or near-duplicate');
-          itemReasons.push(...analysis.cautions);
-        } else if (decisionKeeps.has(file.path) || file.path === best?.path) {
-          disposition = 'keep';
-          itemReasons.push(...(decision?.reasons[file.path] ?? []));
-          itemReasons.push(...(analysis.reasons.length > 0 ? analysis.reasons : ['best available representative']));
-        } else {
-          disposition = 'uncertain';
-          itemReasons.push(...(analysis.cautions.length > 0 ? analysis.cautions : ['close comparison — review recommended']));
-        }
-
-        const uniqueReasons = [...new Set(itemReasons)].slice(0, 5);
-        aggregate[disposition].push(file.path);
-        reasons[file.path] = uniqueReasons;
-        items.push({
-          path: file.path,
-          disposition,
-          score: bestShotScore(file),
-          genre: analysis.genre,
-          analysisConfidence: analysis.confidence,
-          reasons: uniqueReasons,
-        });
-      }
-
-      proposalGroups.push({
-        id: group.id,
-        kind: group.kind,
-        paths: group.files.map((file) => file.path),
-        bestPath: best?.path,
-        confidence: comparisonConfidence,
-        items,
-      });
-    }
-
-    return {
-      eventMode,
-      genre,
-      keep: aggregate.keep,
-      reject: aggregate.reject,
-      uncertain: aggregate.uncertain,
-      unanalysed: aggregate.unanalysed,
-      groups: proposalGroups,
-      reasons,
-      automaticDeletion: false,
-    };
+    return withScoreCache(() => proposeAutoCull(files, options, eventMode, genre));
   } finally {
     configureReviewProfile(previousMode);
     configureCullingGenre(previousGenre);
   }
+}
+
+function proposeAutoCull(
+  files: MediaFile[],
+  options: AutoCullProposalOptions,
+  eventMode: EventMode,
+  genre: CullingGenre,
+): AutoCullProposal {
+  const { leaders: eligible, followers } = collapseShotPairs(files.filter((file) =>
+    file.type === 'photo' &&
+    (!options.skipDuplicates || !file.duplicate),
+  ));
+  const followersByLeader = new Map<string, MediaFile>();
+  for (const file of files) {
+    const leader = followers.get(file.path);
+    if (leader) followersByLeader.set(leader.path, file);
+  }
+  const groups = stableGroupEntries(eligible, Math.max(0, Math.floor(options.visualHashDistance ?? 8)));
+  const aggregate: Record<AutoCullProposalDisposition, string[]> = {
+    keep: [], reject: [], uncertain: [], unanalysed: [],
+  };
+  const reasons: Record<string, string[]> = {};
+  const proposalGroups: AutoCullProposalGroup[] = [];
+
+  for (const group of groups) {
+    const analysisReadyByPath = new Map(group.files.map((file) => [
+      file.path,
+      hasCullingAnalysis(file),
+    ]));
+    const decisionReadyByPath = new Map(group.files.map((file) => [
+      file.path,
+      isAutoCullProposalEligible(file, eventMode),
+    ]));
+    const groupAnalysisComplete = group.files.length === 1 ||
+      group.files.every((file) => decisionReadyByPath.get(file.path));
+    const scores = scoreGroup(group.files);
+    const ranked = rankGroup(group.files, scores);
+    const brackets = findExposureBrackets(group.files);
+    const decision = group.kind !== 'standalone'
+      ? autoCullGroupWithActiveProfile(group.files, options, true, false)
+      : null;
+    const best = decision?.best ?? ranked.find(isAutoBestCandidate) ?? null;
+    // Include a soft/blurred runner-up in confidence measurement: it may be
+    // ineligible as a keeper precisely because the comparison evidence is
+    // strong. Manual rejects remain explicit and are not used as runners.
+    const runnerUp = ranked.find((file) => file.path !== best?.path && file.pick !== 'rejected');
+    const comparisonConfidence = proposalComparisonConfidence(best, runnerUp, genre, scores);
+    const decisionRejects = new Set(decision?.reject ?? []);
+    const decisionKeeps = new Set(decision?.keep ?? []);
+    const items: AutoCullProposalItem[] = [];
+    const bestExposure = best?.exposureValue;
+
+    for (const file of ranked) {
+      const analysis = scoreGenre(file, genre);
+      const subjectPresence = assessSubjectPresence(file);
+      let disposition: AutoCullProposalDisposition;
+      const itemReasons: string[] = [];
+
+      if (file.pick === 'rejected') {
+        disposition = 'reject';
+        itemReasons.push('manual reject');
+      } else if (isMandatoryKeeper(file)) {
+        disposition = 'keep';
+        itemReasons.push('manual/protected keeper');
+      } else if (!analysisReadyByPath.get(file.path)) {
+        disposition = 'unanalysed';
+        itemReasons.push('quality analysis not available');
+      } else if (!decisionReadyByPath.get(file.path) &&
+        (isSportsEventMode(eventMode) || isPeopleFirstEventMode(eventMode))) {
+        // The analysis completed, but its subject evidence is intentionally
+        // insufficient for an automatic decision. Report that distinction
+        // instead of misleading the photographer that analysis never ran.
+        disposition = 'uncertain';
+        if (subjectPresence.confidence === 'uncertain' &&
+            subjectPresence.faceCount > 0 && subjectPresence.personCount === 0) {
+          itemReasons.push('weak/tiny face evidence cannot support an automatic decision');
+        } else if (subjectPresence.confidence === 'probable') {
+          itemReasons.push('uncorroborated subject evidence cannot support an automatic decision');
+        } else {
+          itemReasons.push('subject detection inconclusive — manual review required');
+        }
+      } else if (!groupAnalysisComplete) {
+        // Never reject a completed frame against an incompletely analysed
+        // neighbour. The missing evidence could still change which member is
+        // best, so completed members remain visible but unchanged.
+        disposition = 'uncertain';
+        itemReasons.push('comparison group is still being analysed');
+      } else if (['uncertain', 'probable'].includes(subjectPresence.confidence) &&
+        (isSportsEventMode(eventMode) || isPeopleFirstEventMode(eventMode))) {
+        disposition = 'uncertain';
+        itemReasons.push(subjectPresence.confidence === 'uncertain' &&
+          subjectPresence.faceCount > 0 && subjectPresence.personCount === 0
+          ? 'weak/tiny face evidence cannot support an automatic decision'
+          : 'uncorroborated subject evidence cannot support an automatic decision');
+      } else if (hasDetectedSubject(file) && (subjectFocusConfidence(file) ?? 0) < 0.2) {
+        disposition = 'uncertain';
+        itemReasons.push('subject focus confidence too low for an automatic decision');
+      } else if (file.path !== best?.path && brackets.has(file.path)) {
+        disposition = 'uncertain';
+        itemReasons.push(`part of a ${brackets.get(file.path)}-frame exposure bracket`);
+      } else if (file.path !== best?.path &&
+        typeof bestExposure === 'number' && typeof file.exposureValue === 'number' &&
+        Math.abs(file.exposureValue - bestExposure) >= 0.7) {
+        // Exposure brackets may share the same perceptual hash yet carry
+        // different recoverable highlight/shadow detail. Keep them visible
+        // for review instead of treating one as a redundant frame.
+        disposition = 'uncertain';
+        itemReasons.push(`distinct exposure variant (${Math.abs(file.exposureValue - bestExposure).toFixed(1)} EV)`);
+        itemReasons.push(...analysis.cautions);
+      } else if (decisionRejects.has(file.path) &&
+        // Judge the frame against the winner itself. Two equally good
+        // front-runners make the pick close, not a blurred third frame.
+        proposalComparisonConfidence(best, file, genre, scores) !== 'low' && analysis.confidence >= 0.5) {
+        disposition = 'reject';
+        itemReasons.push(...(decision?.reasons[file.path] ?? ['lower-ranked repeat']));
+      } else if (group.kind === 'standalone') {
+        disposition = 'uncertain';
+        itemReasons.push('no comparable burst or near-duplicate');
+        itemReasons.push(...analysis.cautions);
+      } else if (decisionKeeps.has(file.path) || file.path === best?.path) {
+        disposition = 'keep';
+        itemReasons.push(...(decision?.reasons[file.path] ?? []));
+        itemReasons.push(...(analysis.reasons.length > 0 ? analysis.reasons : ['best available representative']));
+      } else {
+        disposition = 'uncertain';
+        itemReasons.push(...(analysis.cautions.length > 0 ? analysis.cautions : ['close comparison — review recommended']));
+      }
+
+      const uniqueReasons = [...new Set(itemReasons)].slice(0, 5);
+      aggregate[disposition].push(file.path);
+      reasons[file.path] = uniqueReasons;
+      items.push({
+        path: file.path,
+        disposition,
+        score: scores.get(file.path)!.score,
+        genre: analysis.genre,
+        analysisConfidence: analysis.confidence,
+        reasons: uniqueReasons,
+      });
+
+      const follower = followersByLeader.get(file.path);
+      if (!follower) continue;
+      // A manual mark on one half of a pair says nothing about the other.
+      const followerDisposition = isMandatoryKeeper(file) ? 'uncertain' : disposition;
+      const pairReasons = [`RAW+JPEG pair with ${displayName(file)}`, ...uniqueReasons].slice(0, 5);
+      aggregate[followerDisposition].push(follower.path);
+      reasons[follower.path] = pairReasons;
+      items.push({ ...items[items.length - 1], path: follower.path, disposition: followerDisposition, reasons: pairReasons });
+    }
+
+    proposalGroups.push({
+      id: group.id,
+      kind: group.kind,
+      paths: group.files.flatMap((file) => {
+        const follower = followersByLeader.get(file.path);
+        return follower ? [file.path, follower.path] : [file.path];
+      }),
+      bestPath: best?.path,
+      confidence: comparisonConfidence,
+      items,
+    });
+  }
+
+  return {
+    eventMode,
+    genre,
+    keep: aggregate.keep,
+    reject: aggregate.reject,
+    uncertain: aggregate.uncertain,
+    unanalysed: aggregate.unanalysed,
+    groups: proposalGroups,
+    reasons,
+    automaticDeletion: false,
+  };
 }

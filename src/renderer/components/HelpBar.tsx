@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { useAppDispatch, useAppState, useMergedFiles } from '../context/ImportContext';
+import { useAppDispatch, useAppState, useSettledFiles } from '../context/ImportContext';
 import { SESSION_PERSISTENCE_STATUS_EVENT, type SessionPersistenceState } from '../hooks/useSessionPersistence';
 
 const isMac = typeof window !== 'undefined' && window.electronAPI?.platform === 'darwin';
@@ -19,7 +19,7 @@ export function HelpBar() {
     phase, scanPaused, filter, viewMode, selectedPaths, queuedPaths,
     focusedIndex, importRunning, importProgress, ftpSyncStatus,
   } = useAppState();
-  const files = useMergedFiles();
+  const files = useSettledFiles();
   const dispatch = useAppDispatch();
   const [showAiStats, setShowAiStats] = useState(true);
   const [sessionPersistence, setSessionPersistence] = useState<{
