@@ -26,7 +26,7 @@ import { WatchFoldersPanel } from './WatchFoldersPanel';
 import { CatalogPanel } from './CatalogPanel';
 import { ImportHealthDashboard } from './ImportHealthDashboard';
 import { ActionButton, IconButton, SectionHeader, StatusPill } from './ui';
-import { MOD_LABEL } from '../utils/cullingKeys';
+import { isMacPlatform, MOD_LABEL } from '../utils/cullingKeys';
 
 interface SettingsPageProps {
   onClose: () => void;
@@ -724,7 +724,7 @@ export function SettingsPage({ onClose, inline = false }: SettingsPageProps) {
         return;
       }
 
-      const dmlModels = diag?.models?.filter((m) => m.provider === 'dml') ?? [];
+      const dmlModels = diag?.models?.filter((m) => m.provider === 'dml' || m.provider === 'coreml') ?? [];
       const dmlActive = dmlModels.some((m) => m.model === 'detector' || m.model === 'embedder');
       const avgDmlMs = dmlModels.length
         ? dmlModels.reduce((sum, model) => sum + (model.avgInferenceMs ?? model.dmlAvgInferenceMs ?? 0), 0) / dmlModels.length
@@ -755,7 +755,7 @@ export function SettingsPage({ onClose, inline = false }: SettingsPageProps) {
       const reviewFaceMatchingTarget = !fastKeeperTarget && reviewFaceMatching;
       const reviewPersonDetectionTarget = !fastKeeperTarget;
       const reviewVisualDuplicatesTarget = !fastKeeperTarget;
-      const spec = `${profile.cpuCores} CPU threads, ${profile.totalMemGB}GB RAM, ${dmlActive ? `DirectML ${avgDmlMs !== undefined ? `${avgDmlMs.toFixed(1)}ms avg` : `(${dmlModels.map((m) => m.model).join('/')})`}` : 'CPU face analysis'}`;
+      const spec = `${profile.cpuCores} CPU threads, ${profile.totalMemGB}GB RAM, ${dmlActive ? `${dmlModels[0]?.provider === 'coreml' ? 'CoreML' : 'DirectML'} ${avgDmlMs !== undefined ? `${avgDmlMs.toFixed(1)}ms avg` : `(${dmlModels.map((m) => m.model).join('/')})`}` : 'CPU face analysis'}`;
       const summary = `Recommended for ${spec}: face scans ${faceTarget}, GPU load streams ${gpuStressStreamsTarget}, preview workers ${previewTarget}, RAW quality ${rawQualityTarget}%, ${cpuOptimizationTarget ? 'CPU optimization on' : 'CPU optimization off'}, ${fastKeeperTarget ? 'Fast Keeper on, expensive review stages off' : 'full AI review on'}.`;
       setDiagResult(summary);
 
@@ -905,18 +905,18 @@ export function SettingsPage({ onClose, inline = false }: SettingsPageProps) {
 
   const handleGpuStressTest = async () => {
     setDiagnosing(true);
-    setDiagResult(`Running an 8 second DirectML load test with ${gpuLoadStreams} streams. Watch Task Manager > GPU > Compute.`);
+    setDiagResult(`Running an 8 second GPU load test with ${gpuLoadStreams} streams. ${isMacPlatform ? 'Watch Activity Monitor > Window > GPU History.' : 'Watch Task Manager > GPU > Compute.'}`);
     try {
       const r = await window.electronAPI.stressTestFaceGpu?.(8000, gpuLoadStreams);
       if (!r) return;
       const active = r.models
-        ?.filter((m) => m.provider === 'dml')
+        ?.filter((m) => m.provider === 'dml' || m.provider === 'coreml')
         .map((m) => `${m.model}${m.deviceId !== undefined ? `#${m.deviceId}` : ''}`)
         .join('/');
       setDiagResult(
         `Load test ${r.ep ?? 'unknown'}${active ? ` (${active})` : ''}, ${r.streams} streams: ${r.totalRuns} runs in ${(r.durationMs / 1000).toFixed(1)}s, ` +
         `${r.runsPerSecond}/s. Detector ${r.detectorAvgMs.toFixed(2)}ms, embedder ${r.embedderAvgMs.toFixed(2)}ms. ` +
-        'If Task Manager is quiet, switch the graph to Compute_0/Compute_1 or CUDA/DirectML.'
+        (isMacPlatform ? '' : 'If Task Manager is quiet, switch the graph to Compute_0/Compute_1 or CUDA/DirectML.')
       );
     } catch (e) {
       setDiagResult(`Load test error: ${e instanceof Error ? e.message : String(e)}`);
@@ -2878,7 +2878,7 @@ export function SettingsPage({ onClose, inline = false }: SettingsPageProps) {
                 checked={gpuFaceAcceleration}
                 onChange={(e) => handlePerformanceOption('gpuFaceAcceleration', e.target.checked)}
               />
-              <span className="text-xs text-text">GPU face acceleration (DirectML)</span>
+              <span className="text-xs text-text">GPU face acceleration ({isMacPlatform ? 'CoreML' : 'DirectML'})</span>
             </label>
             {gpuStatus !== null && (
               <p className="text-[10px] text-text-muted ml-5 mb-1">
@@ -2887,7 +2887,7 @@ export function SettingsPage({ onClose, inline = false }: SettingsPageProps) {
             )}
             <div className="mb-2 ml-5">
               <div className="mb-1 flex items-center justify-between gap-2">
-                <span className="text-[10px] text-text-secondary">DirectML GPU selection</span>
+                <span className="text-[10px] text-text-secondary">{isMacPlatform ? 'CoreML' : 'DirectML'} GPU selection</span>
                 <span className="text-[10px] font-mono text-emerald-400">Auto</span>
               </div>
               {gpus.length > 0 && (
@@ -2896,7 +2896,9 @@ export function SettingsPage({ onClose, inline = false }: SettingsPageProps) {
                 </p>
               )}
               <p className="mt-1 text-[10px] text-text-muted">
-                Keptra uses the Windows driver-selected DirectML adapter, then benchmarks it against CPU. Display adapter numbers are intentionally not used because Windows display order does not reliably match DirectML device order.
+                {isMacPlatform
+                  ? 'On Apple Silicon, Keptra benchmarks CoreML against the CPU and uses whichever is faster.'
+                  : 'Keptra uses the Windows driver-selected DirectML adapter, then benchmarks it against CPU. Display adapter numbers are intentionally not used because Windows display order does not reliably match DirectML device order.'}
               </p>
             </div>
 
