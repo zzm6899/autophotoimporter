@@ -6370,6 +6370,17 @@ export function ThumbnailGrid() {
             )
           )}
           <ActionButton
+            icon={ShieldCheck}
+            tone="primary"
+            onClick={() => openAutoCullProposal()}
+            disabled={groupedDecisionCount === 0}
+            title={groupedDecisionCount === 0
+              ? 'Available once AI review finds bursts or similar photos to compare.'
+              : 'See suggested keepers and rejects. Nothing changes until you apply, and source files are never deleted.'}
+          >
+            Cull
+          </ActionButton>
+          <ActionButton
             icon={Wand2}
             tone="warning"
             onClick={openBestOfSelection}
@@ -6614,15 +6625,6 @@ export function ThumbnailGrid() {
 
         {showAdvancedTools && (
           <ToolbarGroup className="ml-1">
-            <ActionButton
-              icon={ShieldCheck}
-              tone="danger"
-              onClick={() => openAutoCullProposal()}
-              disabled={groupedDecisionCount === 0}
-              title="Preview proposed keepers, clear rejects, uncertain photos, and unfinished analysis before applying any pick/reject changes. Source files are never deleted."
-            >
-              Cull Preview
-            </ActionButton>
             {groupedDecisionCount > 0 && (
               <ActionButton
                 icon={Sparkles}

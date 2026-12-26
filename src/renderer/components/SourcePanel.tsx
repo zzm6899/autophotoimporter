@@ -596,7 +596,7 @@ export function SourcePanel() {
               </div>
               <div className="flex gap-2">
                 <span className="text-text-secondary font-medium shrink-0">4.</span>
-                <span>Use <strong className="text-text-secondary">Cull Preview</strong> or <strong className="text-text-secondary">Best</strong> to inspect every AI suggestion before applying it.</span>
+                <span>Use <strong className="text-text-secondary">Cull</strong> or <strong className="text-text-secondary">Best</strong> to inspect every AI suggestion before applying it.</span>
               </div>
             </div>
           </>
