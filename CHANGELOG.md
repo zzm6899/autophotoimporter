@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 1.5.22
+
+### Improved
+- **Cull** is now always on the main toolbar, in Simple and Pro mode. It opens the same preview, and nothing changes until you apply it.
+- Click a photo in a cull preview to see it larger with face and people boxes. Use the arrow keys to move, Space to keep or drop a suggestion, and Esc to go back.
+
 ## 1.5.21
 
 ### Added
